@@ -574,6 +574,18 @@ if not _G._wl_con_init then
         error(msg or "Mod reload failed", 2)
     end
 
+    -- mod console commands (Game.OnConsoleCommand): cmd("next"), cmd("round", 10), cmds()
+    function cmd(name, arg)
+        local ok, err = Game.ConsoleCommand(name, arg)
+        if ok then return "sent: " .. tostring(name) .. (arg and (" " .. tostring(arg)) or "") end
+        error(err or "not sent", 2)
+    end
+    function cmds()
+        local list = Game.ConsoleCommands()
+        if #list == 0 then return "No mod console commands." end
+        for _, c in ipairs(list) do _raw_print("  " .. c.Name .. (c.Help ~= "" and ("  -  " .. c.Help) or "")) end
+    end
+
     function help()
         _raw_print("--- Game ---")
         _raw_print("  Game.LocalPlayer / Player(id) / Players()   players (0=Gaia, 1..8)")
@@ -606,6 +618,7 @@ if not _G._wl_con_init then
         _raw_print("  me, sel, players   shortcuts;  print(...), clear(), help()")
         _raw_print("  reload([mod])      hot-reload one mod or all changed mods")
         _raw_print("  reload_mods()      full main-menu mod reload (dat, civs, assets, scripts)")
+        _raw_print("  cmds(), cmd(name [, n])   mod commands (e.g. Last Stand: cmd(\"next\")); SP or MP host")
     end
 
     function _wl_mark(seq)

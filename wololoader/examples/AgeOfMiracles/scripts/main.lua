@@ -142,6 +142,7 @@ local function register_miracles()
             help = "Cost: " .. cost .. " Faith. " .. m.desc,
             condition = m.name,
             condition_action = "disable",
+            mode = "age_of_miracles",   -- only in Age of Miracles games (Wololoader 0.7.5)
         }, m.fallback_icon)
     end
 end
@@ -174,6 +175,34 @@ for _, m in ipairs(MIRACLES) do
     end)
 end
 
+-- Faith income every 10 game seconds: +1 per Monk, +3 per Monk carrying a Relic.
+-- (Relics garrisoned inside a Monastery are not exposed by the Lua Unit/Player API.)
+-- next_income_at (game time of the next payment) is kept so a saved game pays on the same beat.
+local next_income_at = 0
+local function pay_faith()
+    next_income_at = (Game.Time or 0) + 10
+    if not active or ended then return end
+    for _, p in ipairs(Game.Players()) do
+        if not defeated[p.Id] then
+            local monks = #p:Units("Monk")
+            local relic_monks = #p:Units("MonkWithRelic")
+            local gain = monks + relic_monks * 3
+            if gain > 0 then
+                p:AddResource(FAITH_RES, gain)
+            end
+        end
+    end
+end
+local function start_income(delay)
+    if income_timer then Time.Cancel(income_timer) end
+    next_income_at = (Game.Time or 0) + delay
+    if delay >= 10 then income_timer = Time.Every(10, pay_faith) return end
+    income_timer = Time.After(math.max(0, delay), function()
+        pay_faith()
+        income_timer = Time.Every(10, pay_faith)
+    end)
+end
+
 Game.OnStart(function()
     if income_timer then
         Time.Cancel(income_timer)
@@ -200,21 +229,7 @@ Game.OnStart(function()
     counter = UI:CreateCounter("Faith Goal: 0 / " .. target)
     UI.Message("Age of Miracles: gather " .. target .. " Faith or cast Miracles at your Monastery (Page 2)!")
 
-    -- Faith income every 10 game seconds: +1 per Monk, +3 per Monk carrying a Relic.
-    -- (Relics garrisoned inside a Monastery are not exposed by the Lua Unit/Player API.)
-    income_timer = Time.Every(10, function()
-        if not active or ended then return end
-        for _, p in ipairs(Game.Players()) do
-            if not defeated[p.Id] then
-                local monks = #p:Units("Monk")
-                local relic_monks = #p:Units("MonkWithRelic")
-                local gain = monks + relic_monks * 3
-                if gain > 0 then
-                    p:AddResource(FAITH_RES, gain)
-                end
-            end
-        end
-    end)
+    start_income(10)
 end)
 
 Game.OnSecond(function()
@@ -264,3 +279,24 @@ Game.OnSecond(function()
         winner:Win()
     end
 end)
+
+-- Saved games (Wololoader 0.7.5+, MODDING.md "Saved games"): Faith is a resource and the game saves
+-- it; Game.State keeps the rest, so a loaded game does not announce the 1000 / 1500 Faith marks
+-- again, keeps who was defeated and pays Faith on the same 10 s beat as before.
+if Game.OnSave then
+    Game.StateVersion = 1
+    Game.OnSave(function()
+        if not active then return end
+        Game.State.aom = { defeated = defeated, passed_1000 = passed_1000, passed_1500 = passed_1500,
+                           next_income_at = next_income_at, ended = ended }
+    end)
+    Game.OnLoad(function(st, version)
+        local a = st.aom
+        if not active or not a or version ~= 1 then return end
+        defeated, passed_1000, passed_1500 = a.defeated or {}, a.passed_1000 or {}, a.passed_1500 or {}
+        ended = a.ended or false
+        local wait = (a.next_income_at or 0) - (Game.Time or 0)
+        start_income(math.max(0, math.min(10, wait)))
+        print("AgeOfMiracles: state loaded, next Faith in " .. math.floor(math.max(0, wait)) .. " s")
+    end)
+end

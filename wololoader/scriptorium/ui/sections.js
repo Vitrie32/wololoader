@@ -218,19 +218,19 @@
     return sec ? sec.count() : 0;
   }
 
+  // A mod opens on its Overview (details, contents, Save / Check / Test / Share), 0.7.5.
   function defaultSection() {
-    for (const id of ['civs', 'scripts', 'sprites', 'taunts', 'game_modes', 'resources', 'settings']) {
-      if (countOf(id) > 0) return id;
-    }
-    return 'civs';
+    return 'overview';
   }
 
   // ==========================================================================
   // Navigation
   // ==========================================================================
   const NAV_ICONS = {
+    overview: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h11l3 3v15H5z"/><line x1="8.5" y1="9" x2="15.5" y2="9"/><line x1="8.5" y1="13" x2="15.5" y2="13"/><line x1="8.5" y1="17" x2="13" y2="17"/></svg>',
     civs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 01-2 2H5a2 2 0 01-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>',
     game_modes: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 21V4"/><path d="M4 4h14l-2.5 5L18 14H4"/></svg>',
+    scenarios: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5c3-2 6 2 8 0s5-2 8 0v14c-3-2-6 2-8 0s-5-2-8 0z"/><path d="M12 5v14"/></svg>',
     resources: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 20 9 12 22 4 9 12 2"/><polyline points="4 9 20 9"/><polyline points="12 2 9 9 12 22 15 9 12 2"/></svg>',
     settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="8" y2="6"/><line x1="13" y1="6" x2="20" y2="6"/><circle cx="10.5" cy="6" r="2.5"/><line x1="4" y1="12" x2="14" y2="12"/><line x1="19" y1="12" x2="20" y2="12"/><circle cx="16.5" cy="12" r="2.5"/><line x1="4" y1="18" x2="6" y2="18"/><line x1="11" y1="18" x2="20" y2="18"/><circle cx="8.5" cy="18" r="2.5"/></svg>',
     scripts: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="8 7 3 12 8 17"/><polyline points="16 7 21 12 16 17"/><line x1="14" y1="4" x2="10" y2="20"/></svg>',
@@ -258,10 +258,11 @@
       <div class="nav-title">Contents</div>
       ${SECTIONS.map(sec => {
         const n = sec.count();
-        return `<button class="nav-item${sec.id === st.section ? ' active' : ''}" data-section="${sec.id}" title="${esc(sec.label)}">
+        const countHtml = (n === null || n === undefined) ? '' : `<span class="nav-count${n ? '' : ' zero'}">${n}</span>`;
+        return `<button class="nav-item${sec.id === st.section ? ' active' : ''}${sec.id === 'overview' ? ' nav-item-overview' : ''}" data-section="${sec.id}" title="${esc(sec.label)}">
           <span class="nav-icon">${navIcon(sec.id)}</span>
           <span class="nav-label">${esc(sec.label)}</span>
-          <span class="nav-count${n ? '' : ' zero'}">${n}</span>
+          ${countHtml}
         </button>`;
       }).join('')}
       <div class="nav-foot">
@@ -800,7 +801,8 @@ end)
         <p class="empty-card-text">Sprites are the pictures of units, buildings and effects (SLP files). Make one from a PNG or JPG
           with the SLP creator: the mod gets its own copy, and the game's files stay untouched.</p>
         <div class="empty-card-actions">
-          <button class="btn btn-save btn-sm" data-act="sprite-new">New sprite from PNG</button>
+          <button class="btn btn-save btn-sm" data-act="sprite-studio">Open Sprite Studio</button>
+          <button class="btn btn-wood btn-sm" data-act="sprite-new">New sprite from PNG</button>
         </div>
       </div>`;
   }
@@ -2103,6 +2105,17 @@ create_object STONE
     const curMapBase = curMap && typeof curMap.base === 'string' ? curMap.base.toLowerCase() : 'arena';
     const curMapMin = curMap && typeof curMap.min_size === 'string' ? curMap.min_size.toLowerCase() : '';
     const curMapLock = !!(curMap && curMap.lock === true) || !!(seed && seed.map_lock === true);
+    // mod.json "music": "a.mp3" | ["a.mp3", ...] | { tracks, shuffle, setting } (Wololoader 0.7.5)
+    const curMusicRaw = seed ? seed.music : null;
+    const musicTracks = typeof curMusicRaw === 'string' ? [curMusicRaw]
+      : Array.isArray(curMusicRaw) ? curMusicRaw.filter(t => typeof t === 'string')
+      : (curMusicRaw && typeof curMusicRaw === 'object')
+        ? (typeof curMusicRaw.tracks === 'string' ? [curMusicRaw.tracks] : Array.isArray(curMusicRaw.tracks) ? curMusicRaw.tracks.filter(t => typeof t === 'string') : [])
+        : [];
+    const curMusicShuffle = !!(curMusicRaw && typeof curMusicRaw === 'object' && !Array.isArray(curMusicRaw) && curMusicRaw.shuffle === true);
+    const curMusicSetting = (curMusicRaw && typeof curMusicRaw === 'object' && !Array.isArray(curMusicRaw) && typeof curMusicRaw.setting === 'string') ? curMusicRaw.setting : '';
+    const boolSettings = (Array.isArray(mod.settings) ? mod.settings : []).filter(x => x && x.type === 'bool' && typeof x.id === 'string');
+    const music = { tracks: [...musicTracks], credits: null, creditsLoaded: '' };
 
     const rms = rmsFiles();
     const baseOpts = [...MAP_BASES];
@@ -2122,6 +2135,7 @@ create_object STONE
           <button type="button" class="gm-tab active" role="tab" data-gm-tab="identity">Identity</button>
           <button type="button" class="gm-tab" role="tab" data-gm-tab="rules">Lobby &amp; Rules</button>
           <button type="button" class="gm-tab" role="tab" data-gm-tab="map">Map</button>
+          <button type="button" class="gm-tab" role="tab" data-gm-tab="music">Music</button>
         </div>
         <section class="gm-form-section" data-gm-pane="identity">
           <div class="gm-form-sec-head">
@@ -2245,6 +2259,48 @@ create_object STONE
           <p class="gm-map-off-hint" data-role="map-off-hint" ${curMap ? 'hidden' : ''}>Uses whichever map the player picks in the lobby.</p>
         </section>
 
+        <section class="gm-form-section" data-gm-pane="music" hidden>
+          <div class="gm-form-sec-head">
+            <h4 class="gm-form-sec-title">Music</h4>
+            <span class="gm-form-sec-sub">Played in a loop during the mode's matches <code class="mono">music</code></span>
+          </div>
+          <div class="gm-form-sec-body">
+            <p class="form-hint gm-hint-tight">The tracks play one after another on the game's Music channel (the Music volume slider applies) while the game's own soundtrack is quiet; the list starts again at the end. MP3 or WAV; files are copied to <code class="mono">sounds/music/</code>.</p>
+            <ol class="gm-music-list" data-role="music-list"></ol>
+            <div class="picker-row" style="margin-top:8px">
+              <label class="btn btn-wood btn-sm btn-upload">Add tracks...
+                <input type="file" data-role="music-file" accept=".mp3,.wav,.ogg,audio/mpeg,audio/wav,audio/ogg" multiple style="display:none;">
+              </label>
+              <select class="form-select" data-role="music-existing" aria-label="Add a track that is already in sounds/music">
+                <option value="">Already in sounds/music...</option>
+              </select>
+            </div>
+            <p class="form-hint gm-hint-tight" data-role="music-status"></p>
+            <div class="form-grid-2" style="margin-top:8px">
+              <label class="gm-rule-card">
+                <input type="checkbox" id="gm-music-shuffle" ${curMusicShuffle ? 'checked' : ''}>
+                <span class="form-check-text">
+                  <span>Shuffle <span class="muted mono">shuffle</span></span>
+                  <span class="form-check-sub">Plays the tracks in a random order.</span>
+                </span>
+              </label>
+              <div class="form-field">
+                <label for="gm-music-setting">On/off setting <span class="muted mono">setting</span></label>
+                <select id="gm-music-setting" class="form-select">
+                  <option value="">None (always on)</option>
+                  ${boolSettings.map(x => `<option value="${esc(x.id)}" ${x.id === curMusicSetting ? 'selected' : ''}>${esc(x.name || x.id)} (${esc(x.id)})</option>`).join('')}
+                  ${curMusicSetting && !boolSettings.some(x => x.id === curMusicSetting) ? `<option value="${esc(curMusicSetting)}" selected>${esc(curMusicSetting)} (not a bool setting yet)</option>` : ''}
+                  <option value="__new">Make a new "music" setting</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-field gm-field-last" style="margin-top:8px">
+              <label for="gm-music-credits">Credits and license <span class="muted mono">sounds/music/CREDITS.txt</span></label>
+              <textarea id="gm-music-credits" class="form-textarea" rows="3" placeholder="Title - composer - license (e.g. CC BY 4.0, public domain); where it comes from"></textarea>
+            </div>
+          </div>
+        </section>
+
         <p class="form-error" role="alert"></p>`,
       buttons: [
         { label: 'Cancel' },
@@ -2266,6 +2322,9 @@ create_object STONE
             const mapBase = dialog.querySelector('#gm-map-base').value;
             const mapMin = dialog.querySelector('#gm-map-minsize').value;
             const mapLock = dialog.querySelector('#gm-map-lock').checked;
+            const musicShuffle = dialog.querySelector('#gm-music-shuffle').checked;
+            let musicSetting = dialog.querySelector('#gm-music-setting').value;
+            const credits = dialog.querySelector('#gm-music-credits').value;
 
             if (!id) return dialogError(dialog, 'Enter a mode ID.'), false;
             if (id.length > 63) return dialogError(dialog, 'The mode ID must be at most 63 characters.'), false;
@@ -2329,6 +2388,24 @@ create_object STONE
               delete entry.map;
             }
             delete entry.map_lock;
+            if (music.tracks.length) {
+              if (musicSetting === '__new') {
+                if (!Array.isArray(mod.settings)) mod.settings = [];
+                if (!mod.settings.some(x => x && x.id === 'music')) {
+                  mod.settings.push({ id: 'music', name: 'Music', type: 'bool', default: true });
+                }
+                musicSetting = 'music';
+              }
+              const mu = { tracks: [...music.tracks], shuffle: musicShuffle };
+              if (musicSetting) mu.setting = musicSetting;
+              entry.music = mu;
+            } else {
+              delete entry.music;
+            }
+            if (credits !== music.creditsLoaded) {
+              writeFile('sounds/music/CREDITS.txt', new TextEncoder().encode(credits))
+                .catch(e => S.showToast('Could not write CREDITS.txt: ' + e.message, 'error'));
+            }
 
             if (!Array.isArray(mod.game_modes)) mod.game_modes = [];
             if (isEdit) mod.game_modes[editIdx] = entry;
@@ -2404,6 +2481,70 @@ create_object STONE
         }
         updateHint();
         updateScriptHint();
+        // ---- Music tab
+        const musicList = dialog.querySelector('[data-role="music-list"]');
+        const musicFile = dialog.querySelector('[data-role="music-file"]');
+        const musicExisting = dialog.querySelector('[data-role="music-existing"]');
+        const musicStatus = dialog.querySelector('[data-role="music-status"]');
+        const creditsIn = dialog.querySelector('#gm-music-credits');
+        const renderMusic = () => {
+          musicList.innerHTML = music.tracks.length ? music.tracks.map((t, i) => `
+            <li class="gm-music-row">
+              <span class="mono gm-music-name">${esc(basename(t))}</span>
+              <span class="gm-music-btns">
+                <button type="button" class="btn btn-ghost btn-xs" data-mu-up="${i}" ${i === 0 ? 'disabled' : ''} title="Earlier">&uarr;</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-mu-down="${i}" ${i === music.tracks.length - 1 ? 'disabled' : ''} title="Later">&darr;</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-mu-del="${i}" title="Remove from the list (the file stays)">&times;</button>
+              </span>
+            </li>`).join('') : '<li class="muted">No tracks yet: the game\'s own soundtrack plays.</li>';
+          musicList.querySelectorAll('[data-mu-up]').forEach(b => b.addEventListener('click', () => {
+            const i = +b.dataset.muUp; [music.tracks[i - 1], music.tracks[i]] = [music.tracks[i], music.tracks[i - 1]]; renderMusic();
+          }));
+          musicList.querySelectorAll('[data-mu-down]').forEach(b => b.addEventListener('click', () => {
+            const i = +b.dataset.muDown; [music.tracks[i + 1], music.tracks[i]] = [music.tracks[i], music.tracks[i + 1]]; renderMusic();
+          }));
+          musicList.querySelectorAll('[data-mu-del]').forEach(b => b.addEventListener('click', () => {
+            music.tracks.splice(+b.dataset.muDel, 1); renderMusic();
+          }));
+        };
+        const loadExisting = async () => {
+          try {
+            const names = await S.api(`/api/files?folder=${encodeURIComponent(folder())}&dir=${encodeURIComponent('sounds/music')}`);
+            const audio = (Array.isArray(names) ? names : []).filter(n => /\.(mp3|wav|ogg)$/i.test(n)).sort();
+            musicExisting.innerHTML = '<option value="">Already in sounds/music...</option>' +
+              audio.map(n => `<option value="${esc('sounds/music/' + n)}">${esc(n)}</option>`).join('');
+          } catch (e) { /* no folder yet */ }
+        };
+        musicExisting.addEventListener('change', () => {
+          const v = musicExisting.value;
+          if (v && !music.tracks.includes(v)) { music.tracks.push(v); renderMusic(); }
+          musicExisting.value = '';
+        });
+        musicFile.addEventListener('change', async () => {
+          const files = [...musicFile.files];
+          musicFile.value = '';
+          for (const f of files) {
+            const clean = f.name.replace(/[^A-Za-z0-9._ -]/g, '_');
+            const path = 'sounds/music/' + clean;
+            musicStatus.textContent = `Copying ${clean}...`;
+            try {
+              await writeFile(path, await f.arrayBuffer());
+              if (!music.tracks.includes(path)) music.tracks.push(path);
+              musicStatus.textContent = /\.ogg$/i.test(clean)
+                ? `${clean} copied. Note: the game plays MP3 and WAV; convert OGG files before release.`
+                : `${clean} copied to sounds/music.`;
+            } catch (e) {
+              musicStatus.textContent = `${clean}: ${e.message}`;
+            }
+            renderMusic();
+          }
+          loadExisting();
+        });
+        readText('sounds/music/CREDITS.txt').then(t => {
+          music.creditsLoaded = t; if (!creditsIn.value) creditsIn.value = t;
+        }).catch(() => {});
+        renderMusic();
+        loadExisting();
         setTimeout(() => nameIn.focus(), 30);
       }
     });
@@ -3294,6 +3435,13 @@ create_object STONE
 
   const SECTIONS = [
     {
+      id: 'overview', label: 'Overview',
+      sub: 'Name, description and contents of the mod, and the steps to play and share it.',
+      count: () => null,
+      actions: () => '',
+      render: (body) => { if (window.ScStudio) ScStudio.renderOverview(body); }
+    },
+    {
       id: 'civs', label: 'Civilizations',
       sub: 'New civilizations and changes to the civilizations of the game: units, buildings, bonuses.',
       count: () => Object.keys(civsOf()).length,
@@ -3310,6 +3458,13 @@ create_object STONE
           + '<button class="btn btn-save btn-sm" data-act="mode-add">Add game mode</button>';
       },
       render: renderGameModes
+    },
+    {
+      id: 'scenarios', label: 'Scenarios',
+      sub: 'Maps with their own story, made in the game\'s Scenario Editor. Players find them under Standard Game > Scenario.',
+      count: () => treeList().filter(f => /^scenarios\/[^/]+\.(aoe2scenario|scx2?|scn)$/i.test(f.path)).length,
+      actions: () => (window.ScScenarios ? ScScenarios.headerActions() : ''),
+      render: (body) => { if (window.ScScenarios) ScScenarios.render(body); }
     },
     {
       id: 'resources', label: 'Resources',
@@ -3345,7 +3500,8 @@ create_object STONE
       id: 'sprites', label: 'Sprites',
       sub: 'Pictures of units and buildings (SLP files) that the mod adds or replaces.',
       count: () => spriteFiles().length,
-      actions: () => '<button class="btn btn-save btn-sm" data-act="sprite-new">New sprite from PNG</button>',
+      actions: () => '<button class="btn btn-save btn-sm" data-act="sprite-studio" title="Make unit graphics from PNG frames, sprite sheets or GIFs, with player colour, shadow and a preview">Sprite Studio</button>'
+        + '<button class="btn btn-wood btn-sm" data-act="sprite-new">New sprite from PNG</button>',
       render: renderSprites
     },
     {
@@ -3379,6 +3535,7 @@ create_object STONE
     'mode-copy-lua': (el) => copyModeLua(Number(el.dataset.idx)),
     'mode-copy-id': (el) => copyModeId(Number(el.dataset.idx)),
     'mode-delete': (el) => deleteGameMode(Number(el.dataset.idx)),
+    'scen': (el) => { if (window.ScScenarios) ScScenarios.act(el.dataset.op, el.dataset); },
     'res-add': () => resourceDialog(null),
     'res-edit': (el) => resourceDialog(Number(el.dataset.idx)),
     'res-delete': (el) => deleteResource(Number(el.dataset.idx)),
@@ -3413,6 +3570,7 @@ create_object STONE
         renderNav();
       } catch (e) { taskFailed(e); }
     },
+    'sprite-studio': () => { if (window.SpriteStudio) SpriteStudio.open(); },
     'sprite-new': () => {
       if (!window.SlpViewer) return;
       SlpViewer.open();
@@ -3530,7 +3688,11 @@ create_object STONE
   // ==========================================================================
   // The mod was opened, closed or changed
   // ==========================================================================
-  S.onModLoaded(async () => {
+  // whenLoaded(): resolves once the opened mod's file list is read and its first page drawn
+  // (studio.js waits for it before it opens a page for the New mod wizard).
+  let loadedPromise = Promise.resolve();
+  S.onModLoaded(() => { loadedPromise = onModLoaded(); });
+  async function onModLoaded() {
     for (const url of st.urls.values()) URL.revokeObjectURL(url);
     st.urls.clear();
     clearImgUrls();
@@ -3557,7 +3719,7 @@ create_object STONE
     st.section = defaultSection();
     renderNav();
     renderPage();
-  });
+  }
 
   S.onRefresh(() => {
     if (window.BasicWorkspace) BasicWorkspace.leaveEditor();
@@ -3568,6 +3730,19 @@ create_object STONE
   window.ModSections = {
     refresh,
     show,
+    // Runs one page action by name (the data-act names above), e.g. from the New mod wizard or the
+    // command palette. Returns false when there is no such action.
+    act(name, dataset) {
+      const fn = ACTIONS[name];
+      if (!fn) return false;
+      fn({ dataset: dataset || {} });
+      return true;
+    },
+    sections: () => SECTIONS.map(sec => ({ id: sec.id, label: sec.label, sub: sec.sub, count: sec.count() })),
+    tree: () => treeList().slice(),
+    mainText: () => st.mainText,
+    codePath: () => st.code,
+    whenLoaded: () => loadedPromise,
     current: () => st.section,
     reload: async () => { await loadTree(); refresh(); },
     openCode

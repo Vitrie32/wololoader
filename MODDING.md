@@ -33,6 +33,7 @@ Wololoader is a modular runtime mod loader and patcher for **Age of Empires II H
 14. [Lua scripting](#14-lua-scripting)
    - [Scripting API](#scripting-api)
    - [Low-level `wl` API](#low-level-wl-api)
+15. [Scenarios](#scenarios)
 
 ---
 
@@ -76,6 +77,7 @@ A Wololoader mod is completely self-contained. The folder structure looks like t
 │   ├── main.lua                      #   runs at start; loads the other scripts with require
 │   ├── ai/economy.lua                #   a module: require("ai.economy")
 │   └── visual.lua                    #   written by Scriptorium from the node graphs (do not edit)
+├── scenarios/                        # Optional: Scenarios (.aoe2scenario / .scx), see "Scenarios"
 ├── civs/                             # Optional: Custom civilizations
 │   └── my_civ.json                   # One JSON file per civilization
 ├── resources/                        # Optional: Mirrors the game's resources/ folder
@@ -420,7 +422,7 @@ A unit can get its own sprites. Put `"graphics"` in a unit's override (`"units":
 | `walking`, `running` | `walking_graphic` [0], [1] | moving units |
 | `attack` | `attack_graphic` | combat units |
 
-For each animation Wololoader copies the unit's current graphic and points the copy at your SLP, `<mod>/resources/_common/drs/graphics/<slp>.slp`. Everything else comes from the copied graphic: frame and angle counts, speed, sounds, and its extra parts (shadows, the monk's halo, ...). So draw your SLP with the same number of frames and angles as the game's one, or set `"frames"` (1..1000) and `"angles"` (1..64) in the object form; when `angles` changes, the per-angle attack sounds of the copy are dropped. The easiest start is to export the game's own SLP for that animation and repaint it, keeping its frame layout. SLP ids from 15000 up are unused by the game. The unit must already have the animation (a unit without a running graphic cannot get `running`).
+For each animation Wololoader copies the unit's current graphic and points the copy at your SLP, `<mod>/resources/_common/drs/graphics/<slp>.slp`. Everything else comes from the copied graphic: frame and angle counts, speed, sounds, and its extra parts (shadows, the monk's halo, ...). So draw your SLP with the same number of frames and angles as the game's one, or set `"frames"` (1..1000) and `"angles"` (1..64) in the object form; when `angles` changes, the per-angle attack sounds of the copy are dropped. The easiest start is to export the game's own SLP for that animation and repaint it, keeping its frame layout: [Sprite Studio](#sprite-studio) in Scriptorium does that, converts pictures to SLP and writes this key. SLP ids from 15000 up are unused by the game. The unit must already have the animation (a unit without a running graphic cannot get `running`).
 
 ### Common Unit IDs Table
 
@@ -929,6 +931,8 @@ select **Wololoader Base** on the Mods screen and press **Settings**.
 | Formations tab | Formations button in the military command page (restart) |
 | Monks convert nearby enemies | idle monks start converting enemies in range (off by default) |
 | Dev Panel and Lua console | the Dev Panel and Ctrl+Shift+C console (multiplayer: only with cheats on) |
+| Camera zoom | in a match, **Ctrl + mouse wheel** (or **Ctrl+PageDown** / **Ctrl+PageUp**) zooms the map in and out: 250, 200, 170, 150, 125, 100, 90 ... down to the zoom-out limit below. A "Zoom N%" label shows the level for a moment (restart to switch the feature on or off). Only the map is drawn bigger or smaller, the interface keeps its size; it changes nothing in the game, so it is safe in multiplayer. Each new match starts at 100% |
+| Camera zoom out limit | how far it zooms out: **Far (smooth)** (default: 25% at 1920x1080, 18% at 1366x768), **Whole map (slow)** (as far as the graphics card allows: 12% at 1920x1080, a whole Normal map and most of a Giant one; slower with many objects in view), 25%, 50% or 75% |
 
 An older `mod.json` with only a `"features"` object gets the settings list added once at start, with its
 values kept. If the folder is missing (older installs) every feature is on. Installing never overwrites this file.
@@ -938,8 +942,56 @@ Multiplayer: everyone in a game should use the same settings.
 
 ### Playing Multiplayer with Mods
 
-- *Not verified yet:* players who all have **Wololoader** with the **same mods** may be able to play together. This has not been tested; the safe choice for online games is Vanilla Mode.
+- Players who all have the **same Wololoader version** and the **same mods** (same versions, same settings) can play together. The lobby checks this and helps to get there: see Match Host below.
 - If a player without Wololoader attempts to join a modded lobby, the game will reject the connection or desync due to dat checksum differences.
+
+### Match Host: the same mods as the lobby host
+
+Different mods, a missing mod or another mod version put a multiplayer match out of sync. The lobby therefore compares everybody and lets a joiner fix it with one button:
+
+1. Every player's lobby sends a hidden line `[WL] <Wololoader version> <checksum>` (the checksum covers the files and settings of the mods that are switched on). The lobby chat says who has the same mods, other mods, another Wololoader version or no Wololoader.
+2. The **host** also sends its mod settings (`[WLS] <mod id> <part>/<parts>|<json>`; the others use them for this lobby) and its **mod list**: every mod that is switched on, with its version and whether the Mod Hub has it in that version. The list is the text form of a mod pack (see [Mod Packs](#mod-packs)), cut into pieces of 96 characters and sent as `[WLS] @mods <part>/<parts>|<piece>`. None of these lines are shown in the chat.
+3. A joiner whose mods differ reads *"your mods differ from the host's (1 missing, 1 other version, 2 to switch off). Click Active Mods, then Match Host."* in the lobby chat.
+4. **Active Mods** > **Match Host** lists every difference and what will be done about it:
+   - **Download / Update**: the mod is missing or has another version, and the Mod Hub has the host's version: it is downloaded (verified like every Mod Hub install).
+   - **Switch on / Switch off**: the mod is there but off, or on while the host does not use it.
+   - **Ask the host**: the Mod Hub does not have the mod (or only another version than the host's). Wololoader names these mods; get them from the host (or the host updates) and press Match Host again.
+5. Press **Match Host**. The work runs in the background; the screen then says what was done. **Leave the lobby**: back at the main menu the mods are loaded (no restart, see [Main-Menu Mod Hot Reload](#main-menu-mod-hot-reload-level-2)). **Join the lobby again**: the chat now says you have the same mods.
+
+Nothing is deleted: mods the host does not use are only switched off, and a copy of your own that is replaced by the Mod Hub's version is first moved to `wololoader/trash/<mod>-local-<date>`. The game keeps running the mods it has loaded until you are back at the main menu. Everyone needs the same Wololoader version (0.7.5 or newer for Match Host); Wololoader itself is updated from the main menu.
+
+### Strict mods (anti-cheat)
+
+Mods run on every player's machine, so a player could try to play with a changed copy of a mod (more gold in a script, a stronger unit, a see-through forest). **Strict mods** is Wololoader's protection. It is a Wololoader Base setting ("Strict mods in multiplayer (anti-cheat)", on by default); the lobby host's value counts, like all mod settings. In a match with **cheats on** it only warns and nothing below is refused.
+
+**What is compared.** For every switched-on mod, five groups: *data* (`mod.json` by meaning, `civs/`), *scripts* (everything under `scripts/`), *files* (every other file of the mod: random maps, AI, scenarios, sounds, graphics, icons), *settings* (the effective values) and *loaded scripts* (the Lua code the player's game actually ran, so editing a file after starting the game, or putting the original back, is caught). Left out: names starting with `.` (`.hub.json`, `.git`) and folders at the top of the mod whose name starts with `_` (keep sources such as `_src3d` there: Wololoader never reads them). Line endings count: share mods through the Mod Hub or a zip, not a copy that changes them.
+
+**In the lobby** the `[WL]` tag carries the checksum of all of this, and every player also sends its groups (hidden `[WLS] @sums` lines), so the chat names the difference: *"Bob has different mods: Last Stand (scripts). Click Active Mods, then Match Host."*
+
+**At match start** every player sends its groups again as game commands, so every machine sees all reports in the same turn and comes to the same verdict:
+- all equal: *"Wololoader: mod check: 4 player(s), the same mods."*
+- a player differs and **most players agree**: *"Player 3's mods differ from Player 1's: Last Stand (scripts). Removed from the match (Strict mods)."* The player is defeated on every machine in that turn.
+- no majority (1 against 1, 2 against 2): both sides are named and nobody is removed (there is no way to tell who is right).
+- a player who sends no report (an older Wololoader) is named after 30 seconds.
+A hot reload (multiplayer: cheats only) sends a new report.
+
+**During the match**, every 30 seconds of game time the players compare a hash of the game state (every player's resources and object counts) and per mod its loaded code, settings and custom resources. A difference is named: *"state check 4:30: Player 2 differs from Player 1: Last Stand, game state. The game may be out of sync."* Nobody is removed for this (a desync has no culprit); it tells you which mod to look at.
+
+**Commands are checked when they arrive**, on every machine alike: amounts and stat values must be real numbers within ±10,000,000, vanilla resources 0..3, ages 0..3, positions on the map, console commands of mods (`Game.OnConsoleCommand`) only run when the match has cheats on, and at most 400 Wololoader commands per player and game second.
+
+**Button and click handlers.** `Game.OnCommand`, UI `OnClick`/hotkeys, `Game.OnMapClick` and `Game.OnGroupOrder` run on the clicking player's machine only. In a strict match they may still order and remove any units, and change the clicking player, its allies and Gaia; but resources, technologies, ages, unit stats and new units for an **enemy**, the defeat of anyone but yourself, and any `Win` are refused (the call returns `false`, the log says why). Do such things in events, timers or console commands, which run on every machine. Examples that stay allowed: Last Stand's shop (buys for `Game.LocalPlayer`, Scout Network sets a resource of every ally), Age of Miracles' miracles (the caster's own units and Faith; Plague deletes enemy units, which is an order on units).
+
+**Fog of war.** In those same handlers, unit queries (`p:Units`, `Game.UnitsFlat`, `UnitsOfType`, `Game.Snapshot`) leave out enemy objects that the local player cannot see right now (allies, Gaia and your own objects are always there). Events, timers and console commands see everything, as before: the script host decides for everyone there, so they must not depend on one player's view. This changes one example: Age of Miracles' Plague (a button) strikes only enemy villagers the caster can see.
+
+**Who sent a command.** The game's network layer knows which player a command came from; Wololoader reads it and checks every Wololoader command against it, on every machine alike (so a refusal cannot cause a desync):
+- a mod check report or a state report must name its own sender; the state round trigger and console commands only come from the host (the lowest-numbered human player; for the round trigger, the lowest human still in the match);
+- in a strict match, resources, technologies, ages, unit stats and new units are accepted only for the sender, Gaia, the sender's allies or neutrals, and for computer players only from the host; a defeat or a victory only for the sender, or for a computer from the host;
+- a packet shorter than its command is refused, and nothing is judged when the sender is not known (recorded games, single player).
+A refused packet is written to `wololoader.log` ("REFUSED ... from player 2 naming player 3") and the chat says once per player: "Player 2 sent a Wololoader command that is not allowed". Nobody is removed for it. Commands that your own mods send never trip this (they follow the same rules on the sending side).
+
+**What it cannot stop.** A player who changes Wololoader itself can still do what the rules above allow a player to do (give resources to an ally, order or remove any units, which Age of Miracles' Plague uses), and can send nothing the sender checks refuse. Which player a command came from is the game's own information: if a game ever numbers players differently from lobby slots, Wololoader notices (most reports from another slot than they name) and switches the sender rules off for that match. Overlays that a mod draws from timers (which see everything) are the mod author's responsibility. Single player is never affected.
+
+**Testing alone**: in the [multiplayer rehearsal](#multiplayer-rehearsal-testing-alone), an extra empty file `wololoader/ac_selftest.txt` treats the match as cheat-free and adds two pretend players (the first two player numbers that are neither you nor the mode's enemy) and, at 12 seconds, six packets that test the sender checks (four wrong ones refused and logged, two right ones allowed): one equal to you, one with different scripts in your first mod (removed at once) and, at the second state check (1:00), a different game state. The log also shows what the fog of war says about every player's first object.
 
 ### Vanilla Mode
 
@@ -980,11 +1032,31 @@ Runs natively on Windows and on Linux under Wine/Proton. Scriptorium provides an
 
 ### Features
 - **Mod Manager**: Create, enable, disable, and package mods.
+- **Mod Packs**: pick Mod Hub mods, name the pack and share it as a short code or a `.wlpack` file (see [Mod Packs](#mod-packs)).
 - **Scripts**: `scripts/main.lua`, new modules (`New script`, a name like `ai.economy` makes `scripts/ai/economy.lua`) with `Add require to main.lua`, and visual scripts. The node graphs are compiled into `scripts/visual.lua`, which `main.lua` loads with `require("visual")`.
 - **Civ Wizard**: Configure civilization identity, pick base civs, configure AI names, and upload sound/art assets.
 - **Bonus Builder**: Pre-configured bonus presets (starting resources, unit HP boosts, gathering rate multipliers) plus an advanced effect command editor.
 - **Unit Catalog**: Searchable list of all 1300+ game units with base statistics, stat overrides, and side-by-side difference highlighting.
 - **Tech Tree Matrix**: 3-state toggles (Base / Enabled / Disabled) for technologies and units.
+- **Sprite Studio**: unit graphics from your own pictures, see [Sprite Studio](#sprite-studio) below.
+
+### Sprite Studio
+
+Open it from the **Sprites** page of a mod (or Find, Ctrl+K: "Sprite Studio"). It makes the SLP files of the [`graphics`](#unit-graphics-graphics) key and sets that key for you. Work from top to bottom in the left panel; the stage on the right shows the result as the game will draw it.
+
+1. **Picture**: drop (or choose) PNG / JPG / WebP files, one per frame (sorted by name, numbers in order); or **one sprite sheet** (columns = frames, rows = directions; set the grid); or an **animated GIF**; or an **SLP**. All frames must have the same size: the anchor is the same point in each. Optional: a **player colour mask** and a **shadow picture** with the same layout (their opaque pixels mark player colour / shadow). **Scale** resizes (Nearest keeps pixel art sharp, Smooth for painted art).
+2. **Frames and angles**: the angle count of the game graphic and **Mirrored**. The game's 8-angle units keep 5 directions in their SLP, in this order: south (facing you), south-west, west, north-west, north; the game mirrors them for the east side. So 50 pictures for an 8-angle mirrored graphic are 10 frames x 5 directions, direction by direction (16 angles mirrored: 9 directions). Seconds per frame and the pause after a loop are for the preview; in the game the copied graphic's own speed is used.
+3. **Anchor**: the point that stands on the ground at the unit's position (the feet). **Feet** finds it (middle and bottom of the drawn pixels); or click the stage in the Single view. The diamond is one game tile, the white ellipse the unit's footprint.
+4. **Colours**: the picture is mapped onto the game palette (only the 212 colours the game's own unit sprites use). Dithering: None (best for pixel art), Floyd-Steinberg, Atkinson, Ordered. **Player colour**: magenta parts (`#FF00FF` is the main shade; darker magenta = darker shade, pinker = lighter), the game's player-1 blue, a colour you pick (its hue; lightness picks the shade), or the mask picture.
+5. **Shadow and outline**: **Make one from the silhouette** (direction, length, flatness, softness, size; "Like the game's units" resets it), from the picture (half-transparent black pixels, what exported sheets contain), a separate shadow picture, or none. Shadows are written with the shadow command, which the game draws see-through (like trees and buildings); "Solid dark (palette 0)" writes them the way the game's own unit sprites do, which HD draws as solid dark pixels. **Outline behind buildings** adds the player-colour silhouette the game shows when the unit is behind a building (the game's own rule: the transparent pixels outside the unit that touch it).
+6. **Assign to a unit**: the civilization file, then a unit of the game (search the Unit Catalog), a custom unit, the unique unit or the elite unique unit of that file, and the animation (`standing`, `walking`, `attack`, `dying`, `decay`, `running`, `standing2`; animations the unit does not have are greyed out). The SLP id is the first free one from 15000 (not used by the game or this mod). The panel checks your frames and angles against the game graphic Wololoader copies: when they match, Save writes `"walking": 15000`; when they differ it writes `{"slp": 15000, "frames": 6}` (and `angles`); when they cannot fit (the number of pictures does not split into the directions, or Mirrored differs from the game graphic) Save is blocked and says why.
+
+**Save to mod** writes `<mod>/resources/_common/drs/graphics/<id>.slp` and the `graphics` entry, and saves the mod. **Test it** opens the Test in game dialog.
+
+Preview (toolbar): **Single** (one direction, animated; arrows or the turn buttons change the direction), **All angles** (every angle around the unit, mirrored ones marked), **Frames** (every frame of the SLP), **Compare** (next to the game's own graphic of the chosen unit and animation, same direction). Speed: Slow / Normal / Fast like the game's speeds; 8 player colour swatches; **Behind building** shows only the outline.
+
+**Starting from a game sprite**: **Open game sprite...** shows any unit's animation (or any SLP number) from the game's files (read only) with all frames and directions. **Export PNG** saves them as one sheet (frames in columns, directions in rows, the same cell size and anchor for all; player colour as magenta, shadow as half-transparent black) into the mod's `sprite-src` folder and as a download; the file name holds the grid and anchor. Repaint it, drop it back, and the studio cuts it with the same grid and anchor. **Use as template** loads the game sprite into the studio with its frames, angles, anchors and the unit and animation selected; saving it unchanged gives the same pixels as the game's file. **Open mod sprite...** opens an SLP of this mod again (Save writes back to it).
+
 - **Live Validator**: Runs the dat builder in-memory to catch syntax and logic errors before launching the game.
 
 ---
@@ -1051,13 +1123,32 @@ Every script also gets a simple high-level API, written on top of `wl.*` (which 
 | `Game.Time`, `Game.Selected()` | game time in seconds (stops while paused); the units you have selected (first 60) |
 | Player | `.Id`, `.IsLocal`, `.Food`, `.Wood`, `.Stone`, `.Gold`, `.Age` (0..3), `.AgeName` ("Dark".."Imperial"), `.Population`, `.Civ` (civ id: 1..31 game civs, 35+ mod civs), `:IsEnemy(other)`, `:Units(filter)`, `:UnitsOfType(id)` (every unit of one type; `Game.Player(0)` is Gaia) |
 | `p:Units()` / `p:Units("Monk")` / `p:Units(function(u) ... end)` | units; class names: Archer, Trade, Building, Villager, Infantry, Cavalry, Siege, Monk, Transport, FishingShip, Warship, Wall, CavalryArcher, MonkWithRelic |
-| Unit | `.Id`, `.X`, `.Y`, `.Type` (dat unit id), `.Class`, `.ClassName`, `.IsBuilding`, `.Built` (a finished building, not a foundation), `.Owner`, `:Delete()`, `:MoveTo(x, y)` (walk to a map tile; works for Gaia units too) |
+| Unit | `.Id`, `.X`, `.Y`, `.Type` (dat unit id), `.Class`, `.ClassName`, `.IsBuilding`, `.Built` (a finished building, not a foundation), `.Owner`, `:Delete()` (like the player's delete key: the unit dies, a building collapses into rubble), `:Remove()` (gone at once: no death animation, rubble, corpse or sound; use it to tidy the map at the start of a mode), `:MoveTo(x, y)` (walk to a map tile; works for Gaia units too) |
 | `p:AddGold(n)`, `p:AddFood(n)`, `p:AddWood(n)`, `p:AddStone(n)`, `p:AddResource(res, n)`, `p:SetResource(res, n)`, `p:GetResource(res)` | read, add (or subtract), or set vanilla or custom resources by key/name or numeric id (multiplayer-safe lockstep commands) |
 | `Game.Resources()` | list all custom resources declared by enabled mods (`{ id, mod, key, name, icon, start, max, show, description }`) |
 | `Game.ResourceDeposit(key)` | Gaia deposit unit id for a gatherable custom resource (or `nil`) |
 | `Game.GatherInfo(key)` | `{ resource, deposit, male, female }` unit/resource ids for a gatherable custom resource (or `nil`) |
 | `Game.Mode()` | key (`"id"`) of the active custom lobby game mode, or `nil` for vanilla modes |
-| `Game.FreeSpot(x, y [, radius])` | nearest open map tile to (x, y) within `radius` tiles (default 10, at most 24) with no tree, mine, rock, cliff or building, and open tiles around it: returns `x, y` or `nil`. Sees every object on the map (unit lists in Lua hold only the first 2048) |
+| `Game.FreeSpot(x, y [, radius])` | nearest open map tile to (x, y) within `radius` tiles (default 10, at most 24) with no tree, mine, rock, cliff or building, and open tiles around it: returns `x, y` or `nil`. Sees every object on the map. Cheap to call many times in a row: the blocked tiles are collected once per game moment, not once per call |
+| `Game.UnitsFlat(players [, filter])` | fast unit list for big games: `players` is a player, a player id (0 = Gaia) or a list of them. Returns ONE table of parallel arrays `{ N, Id, Type, X, Y, Hp, Class, Owner, Building, Built }` (unit `i` is `r.Id[i]`, `r.X[i]`, ...; `Owner` is a player id), in the game's object order, **without the 2048 limit** of `p:Units()` and far cheaper. See "Fast queries and batched commands" below |
+| `Game.UnitsOfTypes(players, {typeIds})`, `p:UnitsOfTypes({typeIds})` | every unit of several types in one pass over the objects (instead of one `UnitsOfType` call per type): flat arrays like `UnitsFlat` / a list of Unit tables (with `.Hp`) |
+| `Game.Snapshot(players [, filter])` | the same units frozen in a search grid: `s:Count()`, `s:Nearest(x, y [, radius])` -> `id, x, y, distance, type, owner` (or `nil`), `s:InRange(x, y, radius)` -> flat arrays, `s:Flat()` |
+| `Game.AttackMany(units, target)`, `Game.MoveMany(units, x, y)`, `Game.DeleteMany(units)`, `Game.RemoveMany(units)` | one command for many units (`units`: an id, a Unit or a list of them). Returns `sent, skipped` (units that are gone are skipped, no error). Attack and move orders travel in shared packets of up to 60 units |
+| `p:CreateUnits(unitId, { x1, y1, x2, y2, ... } [, { Capturable = false }])` | create many units of one type; returns `sent, skipped`. Creates travel in shared packets of up to 25 units. A unit whose tile is blocked (tree, rock, cliff, building, another unit, water for a land unit, land for a ship) is put on the nearest free tile instead (also for `p:CreateUnit`), so a batch never stacks its units; this happens on every machine alike. Many units made at once play no creation sound each |
+| `Game.SetModeStats(t)` | the game mode's own numbers on the end-of-game statistics screen, as an extra tab next to Timeline: `{ title = "Last Stand", columns = { "Kills", ... }, values = { [playerId] = { 12, 340, ... } }, summary = "..." }`; `nil` clears it. Call it as often as you like, the last call is shown; cleared when a new match starts. See [Mode statistics](#mode-statistics-gamesetmodestats) |
+| `Game.OnConsoleCommand(name, help, fn(n))` | a console command of your mod (name up to 32 chars). The Dev console runs it with `cmd("name" [, n])` (`cmds()` lists all); `n` is an integer (0 if left out). Allowed in single player, MP rehearsal, and for the **multiplayer host with cheats on**; the command travels as a lockstep packet and `fn` runs on **every** machine in the same turn, so it may change the mode's state. Also `Game.ConsoleCommand(name [, n])` (returns `true` or `false, reason`) and `Game.ConsoleCommands()` (list of `{ Name, Help [, Mode] }`). A game mode's commands: `Game.OnConsoleCommand(name, help, fn, { mode = "last_stand" })` lists and runs the command only while that mode is played (`Game.Mode()`), so `cmds()` in another game does not show it; two modes may then use the same name |
+| `Game.UnitIcon(typeId)` | the unit type's own icon from the game (the one the selection panel shows), as a PNG path you can use as `Image` (36x36; it is scaled to the element's size), or `nil` (no game running, unknown type). Made once from the player's own game files into `<game>\wololoader\cache\uniticons` and reused; nothing of the game is shipped with your mod. Units only (buildings use other icon sheets). Reading only: multiplayer safe |
+| `Game.TerrainGrid()` | the map's tiles: `{ W, H, Terrain, Elevation, At }`; `Terrain` and `Elevation` are strings of `W * H` bytes, tile (x, y) at index `y * W + x + 1` (`g.Terrain:byte(i)` = terrain id: 1, 15, 22, 23, 57, 58 are water, 4 and 59 shallows, 10, 13, 17..21, 48..50, 55, 56 forest), `g.At(x, y)` returns terrain, elevation. `nil` without a map. Read once and keep it (the map does not change). Reading only: multiplayer safe. Example: `examples/NapoleonicWars/scripts/terrain.lua` (objectives only on reachable dry land) |
+| `Game.StartPosition(p)` | `x, y` where the map put the player's Town Center when the game mode's `player_start` removed it (`nil` otherwise): the place to build the mode's own start. The same on every machine |
+| `p.IsComputer` | `true` for a computer player |
+| `p:ModifyAttribute(unitId, attr, value [, "add" | "set" | "mul"])` | change a unit type's attribute for this player, like a technology does (dat attribute ids: 0 hit points, 1 line of sight, 5 speed, 12 range, ...); existing units change too, a saved game keeps it. A game command: every machine applies it in the same turn. For a mode's own balance without touching the dat (Napoleonic Wars: longer musket range) |
+| `Game.AddFormation{ name, icon, text, help, mode, condition }` | a formation of your own next to the game's formation buttons (Line, Box, Staggered, Flank) of selected military units: in the formations page (Wololoader Base "Formations tab") or after the game's buttons on the first page. `icon` and the other keys work as in `Game.AddCommand`; `Game.OnCommand(name, fn)` runs on the clicking player's machine, read `Game.Selected()` and order the units (and `Game.TagUnits` them to march in that formation). Example: Napoleonic Wars' Line, Square and Column |
+| `Game.TagUnits(units, group)`, `Game.OnGroupOrder(fn(x, y, ids))` | marching groups: mark some of the **local** player's units with a group number (`0` unmarks). When the player right-clicks the ground with only marked units selected, the game does not send that move; `fn(x, y, ids)` runs on the next frame and the script moves them itself (for example as a block that keeps its formation). Any other order to marked units (attack, move onto an object) is sent as usual and reported as `fn(nil, nil, ids)`, so the script can let them go. Local (only this player's orders): the script's moves are normal commands. Example: `examples/NapoleonicWars/scripts/march.lua` |
+| `Game.Scenario()`, `Game.ScenarioMod()`, `Game.IsScenario(name)`, `Game.OnScenario(name, fn)` | the running scenario's file name (`"Frontier Trial.aoe2scenario"`, `nil` outside scenarios) and the mod that ships it; see [Scenarios](#scenarios) |
+| `Game.Area(x1, y1, x2, y2)`, `Game.InArea(area, x, y)`, `Game.UnitsInArea(players, area [, filter])`, `Game.CountInArea(players, area [, filter])`, `Game.OnAreaEnter(players, area, fn(id, owner, type) [, filter])` | tile rectangles (both corners included, as in the scenario editor; a plain `{x1, y1, x2, y2}` works too) and the units in them; `OnAreaEnter` checks once a second and calls `fn` for each unit that came in. See [Scripting a scenario](#scripting-a-scenario) |
+| `p:LookAt(x, y)` | scrolls player `p`'s view to the tile (the game's Change View trigger effect); only `p`'s own screen moves |
+| `p:SetDiplomacy(other, "Ally" \| "Neutral" \| "Enemy")` | sets `p`'s stance towards `other` (one direction, like the Change Diplomacy trigger effect; call it for both players for an alliance). A game command, multiplayer safe |
+| `UI.Objective(key, text)`, `UI.CompleteObjective(key [, sound])`, `UI.RemoveObjective(key)`, `UI.ClearObjectives()` | an objectives list on screen (top left); completing one ticks it and plays the objective sound. Local drawing only |
 | `Game.ModeEnemy()` | the active game mode's enemy player (`"enemy_player": true` modes), or `nil` |
 | `Game.MapSize()` | side of the (square) map in tiles, from the lobby map size (`nil` if unknown) |
 | `Game.OnMapClick(fn(x, y, button))` | map click event while `Game.SetMapClickCapture(true)` is active (`x`, `y` in tiles, `button` is `"left"` or `"right"`; left-button drag emits throttled clicks); returns a connection with `:Disconnect()` |
@@ -1065,6 +1156,7 @@ Every script also gets a simple high-level API, written on top of `wl.*` (which 
 | `Game.SetUnitControlDisabled(off)` | when `true`, disables manual right-click unit move/attack orders in the main view (reset to `false` on match start / restart) |
 | `Game.Restart()` | restarts the current single-player match on a fresh random map while keeping session values; returns `true` if queued (`false` in multiplayer or when unavailable) |
 | `Game.SetSession(key, value)`, `Game.GetSession(key)`, `Game.ClearSession()` | key-value store (up to 32 keys; numbers or strings, `nil` deletes a key) that survives `Game.Restart()` and is cleared automatically on a new lobby match |
+| `Game.State`, `Game.StateVersion`, `Game.OnSave(fn)`, `Game.OnLoad(fn(state, version))`, `Game.IsLoadedGame()`, `Game.CanSave(v)` | script state that travels with a saved game, see [Saved games](#saved-games-gamestate-gameonsave-gameonload) |
 | `p:Win([team])`, `p:Defeat()` | mark a player (`1..8`) as winner (`team = true` also awards mutual allies with allied victory) or defeated immediately via lockstep commands |
 | `p:CreateUnit(unitId, x, y)` | create a unit (dat unit id, e.g. 125 Monk, 4 Archer) at tile x, y |
 | `p:Research(techId)` | finish a technology instantly (skipped if already researched) |
@@ -1078,6 +1170,7 @@ Every script also gets a simple high-level API, written on top of `wl.*` (which 
 | `UI.Ask(text)` | Yes/No dialog, returns true/false (nil in multiplayer); `UI.Ask(text, fn)` for a callback |
 | `Sound.Play(name)` | `Chat`, `CantDo`, `Tribute`, `Attack`, `TownBell`, `TownRecall`, `Objective`, `Relic`, `Villager` (Town Center villager spawn sound `5353.wav`) |
 | `Sound.PlayFile(path)` | play a WAV/MP3 sound file through the game's SFX channel (`path` relative to the game folder, e.g. `"resources/_common/drs/sounds/5353.wav"`); returns `true` on success |
+| `Sound.PlayMusic(path or {paths} [, { Loop = true, Shuffle = false }])`, `Sound.StopMusic()` | background music (MP3 or WAV) on the game's **Music** channel, so the Music volume slider applies. One path or a list of up to 16 (a playlist: one after another, the whole list again with `Loop`, in a random order with `Shuffle`). A path is inside the mod folder (`"sounds/march.mp3"`), one of the game's files (`"resources/..."`) or a full path; missing files are left out (`false` when none is left). While it plays the game's own soundtrack is silent. A new call replaces the playlist (for example a harder list for a final wave). It stops at the start of the next match, on the statistics screen and in the main menu, together with the script's `Sound.PlayFile` sounds; `Sound.StopMusic()` during a match gives the game its soundtrack back. A game mode can declare its music in mod.json instead (`"music"`, see Custom Game Modes). Local to each player (sound only) |
 | `Time.Wait(s)`, `Time.After(s, fn)`, `Time.Every(s, fn)`, `Time.Cancel(h)` | timers in game seconds: they stop while the game is paused (F3, F10 menu) and follow the game speed (`Time.Wait` only inside events/timers) |
 
 `MOD.civs` lists the civ ids of your mod's own civilizations. Mod scripts run in every game, so a civ mod should check it, e.g. `if Game.LocalPlayer.Civ == MOD.civs[1] then ... end`.
@@ -1110,7 +1203,7 @@ Game.OnCommand("Trade", function(building)
 end)
 ```
 
-- **Parameters**: `building` (required integer unit id), `button` (required integer `1..15`; slot `15` is available on single-page buildings unless protected), `name` (required non-empty string), `icon` (optional integer frame in `50721.slp` or string name of a PNG in `<mod>/icons/commands/<name>.png` owned by the calling mod; default `32`, unknown names log once and fall back to `32`), `text` (optional string, default `name`), `help` (optional string, default `""`), `civ` (optional integer, default `-1` for any civilization), `page` (optional integer `>= 1`, default `1`), `condition` (optional string or `false`, default `name`), `condition_action` (`"disable"` default, or `"hide"`), `shared` (optional boolean, default `false`: when `true`, allies of the building's owner who select it also see this button on the same page and can click it; they see only the shared buttons, none of the owner's own, and the handler runs on the clicking player's machine with `Game.LocalPlayer` = that player). Calling `Game.AddCommand` again with the same `name` from the same mod updates the button in place.
+- **Parameters**: `building` (required integer unit id), `button` (required integer `1..15`; slot `15` is available on single-page buildings unless protected), `name` (required non-empty string), `icon` (optional integer frame in `50721.slp` or string name of a PNG in `<mod>/icons/commands/<name>.png` owned by the calling mod; default `32`, unknown names log once and fall back to `32`), `text` (optional string, default `name`), `help` (optional string, default `""`), `civ` (optional integer, default `-1` for any civilization), `page` (optional integer `>= 1`, default `1`), `condition` (optional string or `false`, default `name`), `condition_action` (`"disable"` default, or `"hide"`), `shared` (optional boolean, default `false`: when `true`, allies of the building's owner who select it also see this button on the same page and can click it; they see only the shared buttons, none of the owner's own, and the handler runs on the clicking player's machine with `Game.LocalPlayer` = that player). `mode` (optional string, a game mode key: the button exists only while that game mode is played, `Game.Mode()`; use it for a mode's shop so it never shows in other games, even if the script does not remove it). Calling `Game.AddCommand` again with the same `name` from the same mod updates the button in place.
 - **Removing**: `Game.RemoveCommand(name)` removes a command registered by your mod (returns `true` if removed, `false` otherwise). Commands belong to the mod that registered them and are removed automatically on mod unload, hot reload, or full script restart. Adding, updating, or removing a command mid-game refreshes an already-open building panel immediately.
 - **Free slots & protected built-ins**: On the Market (`84`), `button = 10` (and `15` on a 1-page panel) is free; slots `6` and `11` hold the `"Sell"` and `"Buy"` labels and are protected. On the Town Center (`109`), `button = 4` is always free (`2, 3, 12, 13, 14` are free in normal games); `5` (Gather Point), `9` (Back to Work), `10` (Ungarrison), and `15` (Town Bell) are protected and never overwritten.
 - **Multiplayer**: Clicks run `Game.OnCommand` only on the clicking player's machine. Always apply gameplay changes through lockstep game commands (`AddGold`, `CreateUnit`, `Delete`, `MoveTo`, etc.) targeting `building.Owner` / `Game.LocalPlayer` rather than mutating shared Lua state directly.
@@ -1139,7 +1232,9 @@ Game.OnSecond(function() label.Text = "Gold: " .. math.floor(Game.LocalPlayer.Go
 | `Placeholder`, `MaxLength`, `Numeric` | text boxes: grey hint while empty, max characters (default 32), digits only |
 | `TextSize`, `Bold`, `Align` | pixels (default 16), `true`/`false`, `Left`/`Center`/`Right` |
 | `Hotkey` | `"F5"`, `"A"`.`"Z"`, `"0"`.`"9"`, `"F1"`.`"F12"`, with optional `"Ctrl+"`, `"Shift+"`, `"Alt+"` prefixes (e.g. `"Ctrl+S"`, `"Alt+F4"`); fires a click when pressed while the button is shown |
-| `Image` | path to a PNG file relative to the mod folder (e.g. `"icons/gold.png"`); drawn scaled into the element rect; buttons with both text and image show the image left of the text |
+| `World` | `{x, y}`: the element sticks to that map tile and moves with the camera (centred on the tile, `Position` is an offset in pixels); hidden while the tile is outside the map view. For labels over objectives, flags and the like. `false` = normal screen element. Root elements only |
+| `MinimapAt` | `{x, y}`: the element sits on the minimap at that tile (centred; `Position` = offset) |
+| `Image` | path to a PNG file relative to the mod folder (e.g. `"icons/gold.png"`), or a path returned by `Game.UnitIcon`; drawn scaled into the element rect (frames and buttons; labels draw no image); buttons with both text and image show the image left of the text |
 
 Text boxes: click to type (the game gets no keys meanwhile), Enter submits, Esc or a click elsewhere leaves; `box.Text` is the current text, `:OnChanged(fn(box, text))` fires on every edit, `:OnSubmit(fn(box, text))` on Enter, `:Focus()` puts the cursor in it.
 
@@ -1204,7 +1299,7 @@ The Scripting API above is built on these functions; they stay available.
 - A single script run or event handler is aborted with an error after 10 million Lua instructions (so an endless loop cannot freeze the game). The count includes every coroutine the call runs, and the abort cannot be caught with `pcall`, `xpcall` or `coroutine.resume`. A `require` inside the call shares this count. The Lua state is limited to 64 MB.
 - Errors never crash the game. They are written to `wololoader.log` as `[lua:<mod id>] ...` (a module's errors name the module file). A handler that raises an error is disabled (the other handlers keep running); an error in `main.lua` itself keeps the handlers registered before it.
 - Log lines longer than about 250 characters are cut off. A mod writes at most 2000 log lines per game; after that its output is not logged until the next game.
-- UI images (`Image`) must be files inside the mod folder: absolute paths and `..` are refused.
+- UI images (`Image`) must be files inside the mod folder: absolute paths and `..` are refused. The only exception are the unit icons `Game.UnitIcon` makes (`<game>\wololoader\cache\uniticons\<name>.png`, checked in C: that folder, a plain file name, `.png`).
 
 ### The `MOD` table
 
@@ -1228,6 +1323,138 @@ The Scripting API above is built on these functions; they stay available.
 | `wl.wait(seconds)` | Pauses the running event handler or timer callback for `seconds` (game time) and then continues. Only works inside handlers, timer callbacks and ask callbacks (they run as coroutines); calling it at the top level of `main.lua` raises an error. Call it directly from the handler, not from your own `coroutine.create` threads. |
 | `wl.version` | The Wololoader version string, for example `"0.3"`. |
 
+### Fast queries and batched commands
+
+For game modes with thousands of units (`p:Units()` builds a table per unit and stops at 2048 objects):
+
+```lua
+-- every unit of the players, as parallel arrays (no table per unit, no limit)
+local r = Game.UnitsFlat(Game.Players())
+for i = 1, r.N do
+  if r.Hp[i] < 10 and not r.Building[i] then print(r.Id[i], r.Type[i], r.X[i], r.Y[i], r.Owner[i]) end
+end
+
+-- filters: a class name, or a table
+Game.UnitsFlat(1, "Villager")
+Game.UnitsFlat({ 1, 2 }, { Buildings = true })              -- only buildings (false: no buildings)
+Game.UnitsFlat(0, { Types = { 59, 66, 102 } })              -- only these unit types
+Game.UnitsFlat(1, { ExceptTypes = { 837, 274 }, Class = "Infantry" })
+Game.UnitsFlat(1, { All = true })     -- also objects the game keeps apart (flags, map revealers)
+Game.UnitsFlat(2, { Alive = true })   -- leave out units that are dying or lie dead (hp 0)
+Game.UnitsOfTypes(0, { 59, 66, 102 }) -- = UnitsFlat with Types and All
+
+-- "what is near?": freeze the targets once, then ask as often as needed
+local targets = Game.Snapshot(Game.Players(), { ExceptTypes = { 837, 274 } })
+local horde = Game.UnitsOfTypes(enemy, HORDE_TYPES)
+for i = 1, horde.N do
+  local id, x, y, dist = targets:Nearest(horde.X[i], horde.Y[i], 7)   -- nil: nothing within 7 tiles
+  if id then Game.AttackMany(horde.Id[i], id) end
+end
+
+-- many units, one order
+Game.AttackMany(horde.Id, castleId)        --> sent, skipped
+Game.MoveMany({ 1203, 1204, 1207 }, 60, 60)
+enemy:CreateUnits(74, { 10.5, 10.5, 11.5, 10.5, 12.5, 10.5 })
+```
+
+- The arrays are in the game's object order (per player, in the order of `players`), the same on every machine at the same game time. `Nearest` picks the earlier unit when two are equally far. A snapshot does not follow the game: make a new one each time you look (it costs about as much as one `UnitsFlat`).
+- `Hp` is the current hit points. `Built` is true for a finished building. `Class` is the class number (see the unit class table); a filter takes the name or the number.
+- Batching also happens on its own: `unit:Attack(t)`, `unit:MoveTo(x, y)` and `p:CreateUnit(...)` calls made in the same moment share packets (attack: same target; move: same point; creates: one after another for the same player). 1000 creates are 40 packets instead of 1000. Units that died before the order runs are dropped from it; every unit of a shared order walks on its own (no formation).
+- Commands are sent on the next frame, at most 100 packets a second. In multiplayer they wait until 3 s after the start of the match (earlier ones were lost) and all players execute them on the same turn.
+- The polled events (`Game.OnUnitCreated`, `OnUnitDied`, `OnBuildingDone`) compare unit ids in C and only build tables for units that changed; they also see every unit now (no 2048 limit). They cost nothing when no script uses them.
+
+### Mode statistics (`Game.SetModeStats`)
+
+A game mode can add its own table to the game's end-of-game statistics screen (the one with the Score, Military, Economy, Technology, Society and Timeline tabs). It shows up as an extra tab to the right of **Timeline**, drawn with the game's own tab art and fonts. Clicking it shows one row per player (the same rows, names and team shields as the game's tabs) with the mode's columns; the `summary` line is shown under the table.
+
+```lua
+Game.SetModeStats({
+    title = "Last Stand",                          -- tab and table title
+    columns = { "Kills", "Points earned", "Items" }, -- up to 8 column names
+    values = {                                     -- per player id (1..8): numbers or short strings
+        [1] = { 12, 340, 3 },
+        [2] = { 7, 120, "-" },
+    },
+    summary = "Survived 14 rounds",                -- optional
+})
+Game.SetModeStats(nil)                             -- no tab
+```
+
+- Call it whenever the numbers change (once a second, or at the end of the match): the last call before the statistics screen opens is shown. A new match clears it.
+- Numbers: whole numbers as they are, others with one decimal. Booleans show as Yes / No. Strings are cut to 31 bytes (cells), 47 (column names), 63 (title) and 255 (summary); new lines become spaces.
+- Players without a row in `values` get empty cells. Cells beyond the named columns are ignored; without `columns`, the widest row decides how many (unnamed) columns are shown.
+- Every machine runs the same script, so in multiplayer every player sees the same table. It sends no game commands and never changes the game.
+- Without a call (or after `nil`) the statistics screen stays exactly as the game made it.
+
+### Saved games (`Game.State`, `Game.OnSave`, `Game.OnLoad`)
+
+Everything a script keeps in Lua variables is gone when a player saves the match and loads it later:
+the game saves its own world (units, resources, techs), not the scripts. `Game.State` is the part of
+a mod's script state that travels with the saved game (Wololoader 0.7.5+).
+
+| API | What it does |
+|---|---|
+| `Game.State` | this mod's table that is written into the saved game. A fresh `{}` at every match start; the saved table again when a saved game is loaded (before `Game.OnStart`). You may replace it (`Game.State = { ... }`). |
+| `Game.StateVersion` | integer >= 0 (default `1`), saved with `Game.State` and given to `Game.OnLoad`: raise it when the layout of your state changes and convert old states there |
+| `Game.OnSave(fn())` | called just before the game writes a saved game: copy what you need into `Game.State` |
+| `Game.OnLoad(fn(state, version))` | called after `Game.OnStart` when a saved game was loaded: `state` is `Game.State`, `version` the saved `Game.StateVersion`, or `nil` when the save holds nothing of this mod (saved without it, or by an older Wololoader) |
+| `Game.IsLoadedGame()` | `true` in a match that was loaded from a saved game |
+| `Game.CanSave(value)` | `true, bytes` or `false, reason`: the same check `Game.State` gets when the game is saved |
+
+```lua
+local score, raid_ends_at, hero_id = 0, nil, nil
+Game.StateVersion = 2
+Game.OnStart(function()
+    if Game.IsLoadedGame() then return end      -- Game.OnLoad below continues a loaded game
+    score, raid_ends_at = 0, Game.Time + 180    -- times as game time: they stay right in a saved game
+end)
+Game.OnSave(function()
+    Game.State.score = score
+    Game.State.raid_ends_at = raid_ends_at
+    Game.State.hero_id = hero_id                -- units and players by Id, never the object
+end)
+Game.OnLoad(function(st, version)
+    if not version then return end              -- an old save: rebuild from the map instead
+    if version < 2 then st.score = (st.points or 0) * 10 end   -- migrate an older layout
+    score, raid_ends_at = st.score, st.raid_ends_at
+    hero_id = st.hero_id
+    -- rebuild what is not data: labels, counters, timers (Time.After(raid_ends_at - Game.Time, ...))
+end)
+```
+
+Order on a loaded game: `Game.State` is restored, then `Game.OnStart` handlers run (`Game.IsLoadedGame()` is
+`true`), then `Game.OnLoad` handlers, all before the first `Game.OnSecond` and the first timer. On a new
+match `Game.OnLoad` is not called.
+
+What can be saved: `nil`, booleans, numbers (integers stay integers, floats keep every bit), strings (any
+bytes) and tables of them, nested up to 64 levels. A table used in two places stays one table after
+loading, and cycles (`t.self = t`) are kept. Keys must be strings, numbers or booleans. Refused, with a
+message that names the place (`Game.State.units[3].owner: a table with a metatable ... save its Id
+instead`): functions, coroutines, userdata (`Game.Snapshot` results), tables with a metatable (`Unit`,
+`Player` and UI objects) and tables as keys. At most 1 MB per mod (encoded). A mod whose state cannot be
+saved gets a notification and is left out; the other mods are still saved, and the game's own save is
+never affected.
+
+Not saved: `wl.after` / `wl.every` / `Time` timers, waiting coroutines, UI elements, music,
+`Game.TagUnits` marks, console commands and Lua-side caches. Keep deadlines as game times
+(`Game.Time` continues in a loaded game) and make timers, labels and marks again in `Game.OnLoad`. The
+mode's mod.json `"music"` starts again by itself.
+
+How it is stored: the state block (all mods, with each mod's id, version and `StateVersion`, plus a
+checksum) is appended to the saved game file itself (`.aoe2spgame`, `.aoe2mpgame`), after the game's
+own compressed data, which the game reads up to its end and no further. So it travels with the file
+(rename, copy, overwrite), the game and other tools read the file as before, and a saved game loaded
+without Wololoader just plays without the mod state. A saved game made before 0.7.5 loads with
+`version == nil` in `Game.OnLoad`. A state block whose game time does not match the loaded game (another
+file) or whose checksum is wrong is ignored (logged). A mod that is not enabled any more keeps nothing;
+a newer mod version gets the old state with its old `StateVersion`.
+
+Multiplayer: every machine writes its own copy of the save at the same game moment, with the state its
+own scripts have, and restores it from its own copy, so the state is the same everywhere as long as the
+scripts keep their state from shared game data and game time (the rule for multiplayer scripts anyway).
+Keep machine-local things (the local player's UI, its selection groups) separate from the mode's shared
+state. Recorded games (`.aoe2record`) are not touched; a replay starts at time 0 and gets no state.
+
 ### Timers, waiting and multiplayer
 
 - Timers and `wl.wait` use **game time**: they stop while the game is paused (F3, F10 menu) and follow the game speed. They are driven from the game screen's per-frame update.
@@ -1241,6 +1468,8 @@ The Scripting API above is built on these functions; they stay available.
 |---|---|---|
 | `game_start` | none | fired when a game starts (`Game.OnStart`) |
 | `every_second` | none | fired once per game second (`Game.OnSecond`) |
+| `game_save` | none | the game is writing a saved game (`Game.OnSave`) |
+| `game_load` | `StateVersion` (-1 = none) | after `game_start` of a loaded game (`Game.OnLoad`) |
 | `game_end` | none | planned, not fired yet |
 
 ## Custom taunts
@@ -1346,6 +1575,8 @@ Scriptorium includes a **Test it** button on each civilization row and in the ci
 }
 ```
 
+`"scenario": "MyMod/Arena"` starts a scenario of a mod instead of a random map (see [Scenarios](#scenarios)); the scenario then decides map, players and civs.
+
 *(Never runs in Vanilla Mode or in multiplayer.)*
 
 ---
@@ -1359,6 +1590,8 @@ Create an empty file `wololoader/mp_rehearsal.txt` in the game folder and restar
 - `Game.IsMultiplayer()` returns `true`, so scripts take their multiplayer branches (hot reload and the Dev Panel follow the multiplayer rules: cheats only).
 
 The game itself stays single player (nothing goes over a network), so it does not replace a real match: it catches errors in your mode's multiplayer logic. Delete the file to turn it off.
+
+**Match Host alone**: in the rehearsal, a file `wololoader/mp_rehearsal_host.txt` holding a pack code or the text of a `.wlpack` file is a pretend host's mod list. **Mods** > **Install Pack** then offers it as "rehearsal host list" with the lobby's rules (equal versions, other mods switched off), so the Match Host screen can be tried without a second player.
 
 ## Hot Reload (Lua scripts)
 
@@ -1380,6 +1613,34 @@ You can browse, install, update, and uninstall community mods directly inside Ag
 2. Browse the paged mod list (icon, name, version, author, and Installed/Update badge). Select any mod to view its description, size, tags, and dependencies.
 3. Click **Install** or **Update** to download and verify the archive (SHA-256, size, and safe ZIP checks run in a background thread with live progress in the status line; dependencies are installed first). Click **Uninstall** to move a Hub-installed mod to `wololoader/trash/`.
 4. Click **Refresh** to reload the remote index, or **Back** to return to the **Mods** screen (which rescans installed mods and hot-reloads changes when returning to the Main Menu).
+
+---
+
+## Mod Packs
+
+A mod pack is a name and a list of Mod Hub mods, so a group of friends gets the same mods with one action.
+
+**Making one**: in Scriptorium open the **Mod Packs** tab, tick the mods, name the pack and press **Copy code** (a short text to paste into a chat), **Download .wlpack** (a file to send) or **Save to my game**. In the game, **Mods** > **Install Pack** > **Copy My Mods** copies a pack code of the mods you have switched on.
+
+**Installing one**: copy the code (or put the `.wlpack` file into `<game>/wololoader/packs/`), open **Mods** and press **Install Pack**. The screen lists what is missing, too old or switched off; **Install Pack** downloads the missing mods from the Mod Hub and switches the pack's mods on. Your other mods are not touched. Mods the Mod Hub does not have are named, not skipped: ask who made the pack for them. With several packs (clipboard and files) the arrows at the top right switch between them; **Refresh** reads the clipboard and the folder again.
+
+**The `.wlpack` file** is JSON:
+
+```json
+{
+  "wlpack": 1,
+  "name": "Friday night",
+  "mods": [
+    { "id": "LastStand", "version": "2.5" },
+    { "id": "MerchantCaravans" }
+  ]
+}
+```
+
+- `id`: the mod's folder name (its Mod Hub id). At most 64 mods.
+- `version` (optional): the lowest version that will do. A player with an older copy gets the Mod Hub's version; without `version` any installed copy is fine. A plain string (`"LastStand"`) may be written instead of the object.
+
+**The share code** is the same list as one line of text, `1|<name>|<id>:<version>:<flags>|<id>...` (flags: `h` = on the Mod Hub, `x` = switched off; empty fields at the end are left out), written as `WLP1.<base64url of that text>.<4 hex check digits>`. White space inside a code is ignored and it may sit inside other text. The lobby host's mod list (see [Match Host](#match-host-the-same-mods-as-the-lobby-host)) is this same text, compared strictly (equal versions, other mods off). The code lives in `wololoader/src/modlist.c` and is shared by the game and Scriptorium (`POST /api/pack/encode`, `/decode`, `/save`).
 
 ---
 
@@ -1551,11 +1812,17 @@ Add a `"game_modes"` array to `mod.json`:
 | `map` | *(none)* | The mode's own random map: `{ "script": "resources/_common/random-map-scripts/MyMap.rms", "base": "arena", "min_size": "medium", "lock": true }`. In a single-player lobby the mode selects it as the Custom map and keeps it selected (picking another map snaps back). If `"lock": true` (or top-level `"map_lock": true`), Map Style and Location are hidden in the single-player lobby, and if `"min_size"` is set, Map Size is also hidden and locked to that size. If the script is not found in the lobby list, `base` (`arabia`, `fortress`, `arena` or `nomad`) is used and its script is served from the mod. In a multiplayer lobby the host picks the map by hand. Example: `examples/LastStand`. |
 | `default_visibility` | *(none)* | `"normal"` (fog of war), `"explored"` or `"all"`: the lobby's Reveal Map is set to it when the mode is picked (single player and the multiplayer host); players can still change it. |
 | `enemy_player` | `false` | `true`: at start (single player) one more computer player is added on its own team as the mode's enemy; Lua gets it with `Game.ModeEnemy()`. It is not defeated while it owns nothing, so the script can spawn its waves for it. It cannot resign either (its resign command is ignored on every machine). Needs a free player slot (else `Game.ModeEnemy()` is `nil`). |
+| `player_start` | `"default"` | What every player keeps of the start the random map gives it: `"default"` (Town Center, villagers, scout), `"no_town_center"` (only the Town Center and its parts are removed), `"nothing"` (everything is removed), or a list of unit ids to remove (`[83, 293, 448]` = villagers and scout; a Town Center id removes the whole Town Center). Wololoader removes them at game start, before the first frame and without any death animation (no collapsing building, rubble or corpses), on every machine alike (no command is sent, so nothing is late in multiplayer). A loaded savegame is not touched. Clash of Empires and Napoleonic Wars use `"nothing"`; `Game.StartPosition(p)` tells the script where the removed Town Center stood. |
+| `enemy_start` | like `player_start` | The same for the mode's enemy (`enemy_player`): `false` (or `"nothing"`) = the enemy starts with nothing (Last Stand), `true` / `"default"` keeps its start, and the other values of `player_start` work too. Left out, the enemy follows `player_start`. |
 | `reveal_map` | `false` | `true`: the match starts with the map fully visible (lobby Reveal Map = All Visible, no fog of war). Clash of Empires uses it. |
 | `player_count` | `0` | `2`..`8`: forces the exact player count in a single-player lobby (`0` keeps the lobby setting). With `player_count: 2` and `"enemy_player": true`, Player 1 is locked on Team 1 and Player 2 on Team 2 as `Game.ModeEnemy()`. When `player_count` is `2`..`8`, `teams: "all"` is not applied. |
+| `music` | *(none)* | The mode's own music, played on the Music channel from the start of each of its matches (also a loaded one) and stopped at the statistics screen and in the menu; the game's soundtrack is silent meanwhile. `"sounds/music/march.mp3"`, a list `["a.mp3", "b.mp3"]`, or `{ "tracks": [...], "shuffle": false, "setting": "music" }`: the tracks play one after another and the list starts again; `shuffle` plays them in a random order; `setting` names a bool setting of the mod that switches the music off. Paths are inside the mod (up to 12 tracks; MP3 or WAV). Scriptorium's game mode editor has a **Music** tab for it (tracks copied to `sounds/music/`, order, shuffle, on/off setting, credits in `sounds/music/CREDITS.txt`). Scripts can change it during a match with `Sound.PlayMusic({...})`. Examples: Clash of Empires, Napoleonic Wars |
 | `no_auto_defeat` | `false` | `true`: ignores the engine's automatic defeat check (e.g. when a player has no starting village or loses all units) until the match is won; Lua `p:Defeat()` still works. |
+| `defeat_grace` | `0` | Seconds (1..120) after the start during which the engine's automatic defeat is ignored. For a mode that builds its start with script commands (`player_start`: `"nothing"`): in multiplayer those commands wait the first seconds of the match, and without a grace the engine finds no units and defeats every player at once ("Game over"). Later the engine's defeat works as usual; the clock is the match clock, the same on every machine. |
 
 *(Custom game modes are loaded at startup before the game initializes its mode table; toggling a mod that adds game modes requires restarting the game. If a player disables a mode mod whose ID was saved in their profile or a savegame, Wololoader automatically falls back to Random Map.)*
+
+**A mode's own map.** Napoleonic Wars (`examples/NapoleonicWars`) ships its map as a random map script, `resources/_common/random-map-scripts/NapoleonicField.rms` (rivers from a water base with player lands, shallow fords from connections, hills, few woods, Gaia villages), and selects it with `"map": { "script": ..., "lock": true }`. A random map script is generated by the game from the match's map seed, so every machine of a multiplayer match gets the same map without any script work; a Lua-built map would have to send every terrain change as a command. The script places only a Town Center per player; `"player_start": "nothing"` removes it before the first frame and the mode builds its camp at `Game.StartPosition(p)`. In a multiplayer lobby the host picks the map by hand, so the mode works on other maps too.
 
 ### 2. Scripting mode rules in Lua
 
@@ -1570,8 +1837,103 @@ end)
 
 See `wololoader/examples/LastTownStanding/` for a complete working example.
 
+---
 
+## Scenarios
 
+A mod can ship scenarios: put the files in its `scenarios` folder.
 
+```
+<game>/wololoader/mods/MyMod/
+├── mod.json
+├── scenarios/
+│   └── Frontier Trial.aoe2scenario   # .scx, .scx2 and .scn work too
+└── scripts/main.lua                  # optional: objectives for it
+```
 
+- **Where it shows up**: while the mod is on, the scenario is listed under **Single Player > Standard Game > Game: Scenario...** and in the **Map Editor > Edit Scenario** list, like the game's own scenarios (they live in `<game>/resources/_common/scenario/`). Switch the mod off and it is gone. Nothing is copied into the game folder. The Mods screen shows "N scenarios" for the mod.
+- **Mod civilizations** can play in a scenario: the editor lists them (Players). A scenario stores the civ number the game gave the civ at start (35, 36, ... in the order of the enabled mods), so players need the same mods on, in the same order.
+- **Script**: the scenario editor's Script page writes `scripts/scenarios/<name>.lua` (required from `main.lua`) with a starter that fits the scenario, and puts areas, points and object ids picked on the map into it.
+- **Making one in Scriptorium**: Scenarios page > **New scenario**, or **Edit** on a scenario of the mod. The editor shows the map as the game does and sets players (civilization, colour, age, resources, diplomacy) and the texts (instructions, hints, history, victory and defeat), paints terrain and hills, places units, buildings, resources and trees, and makes the game's own triggers and victory settings; **Test in game** starts it.
+- **Making one**: build it with the game's own Scenario Editor (Map Editor > Create Scenario) and save it; the game writes `<game>/resources/_common/scenario/<name>.aoe2scenario`. Move that file into your mod's `scenarios` folder.
+- **Names**: the file name is what players see and what scripts test, so make it unique (for example start it with your mod's name). If two mods ship the same name, the mod later in the list wins (the log says so). A file of the same name in the game's own scenario folder always wins: editing a mod scenario in the Map Editor and saving it writes a copy into the game folder, and that copy is what then loads, until you move it back into the mod.
+- **Multiplayer**: every player needs the same mods (the lobby check compares them), so everyone has the file.
 
+### Campaigns
+
+A mod can ship campaigns: put `.aoe2campaign` files in its `campaigns` folder (Scriptorium's **Campaigns** builder on the Scenarios page makes them from the mod's scenarios).
+
+```
+MyMod/
+├── campaigns/
+│   ├── Frontier Saga.aoe2campaign    # the scenarios, copied in, in order
+│   ├── Frontier Saga.json            # optional map screen: chapter names, positions, mouse-over texts
+│   └── Frontier Saga.wlcamp          # Scriptorium's project file (the game ignores it)
+```
+
+- **Where it shows up**: Single Player > Campaign Menu > **Community Campaigns**, while the mod is on. Winning a chapter opens the next; the game keeps the progress in the player's profile.
+- **Map screen** (`<name>.json`, the game's own format, see `resources/_packages/custom-campaign-fallback/map_screen_data_info.md`): `ButtonPlacementInfo` sets each chapter's name, position (top-left of the button, in pixels of a 1366 x 768 screen) and mouse-over text. The picture keys of that file (`BackgroundImageFileName` and the button images) are not used by HD 5.8 for these campaigns: the game keeps its parchment map.
+- A campaign holds copies of its scenarios: change a scenario, then save the campaign again in Scriptorium to update it.
+
+### Scripting a scenario
+
+Mod scripts run in every game, so check which scenario is running:
+
+| Name | What it is |
+|---|---|
+| `Game.Scenario()` | file name of the running scenario (`"Frontier Trial.aoe2scenario"`), or `nil` (random map, other modes). Also for the game's own scenarios |
+| `Game.ScenarioMod()` | folder name of the mod that ships it, or `nil` |
+| `Game.IsScenario(name)` | `true` when the running scenario is `name` (case does not matter, the extension may be left out) |
+| `Game.OnScenario(name, fn)` | `fn()` at the start of every match of that scenario (after `Game.OnStart` handlers registered before it) |
+
+Register your handlers once, at the top of `main.lua`, and switch them on in `Game.OnScenario`; handlers registered inside it would be added again in every match:
+
+```lua
+local active, counter = false, nil
+Game.OnStart(function() active = false end)
+Game.OnScenario("Frontier Trial", function()
+    active = true
+    counter = UI:CreateCounter("Villagers: 0 / 15")
+    UI.Message("Grow your village to 15 villagers.")
+end)
+Game.OnSecond(function()
+    if not active then return end
+    local me = Game.Player(1)
+    local n = #me:Units("Villager")
+    counter:SetText("Villagers: " .. n .. " / 15")
+    if n >= 15 then active = false; me:Win() end
+end)
+```
+
+Scenario helpers (areas, objectives, camera, diplomacy):
+
+```lua
+local FORD = Game.Area(24, 62, 32, 68)        -- Scriptorium's scenario editor: Script > Insert area
+Game.OnScenario("Frontier Trial", function()
+    UI.Objective("ford", "Bring an army to the ford")
+    UI.Objective("tc", "Destroy the enemy Town Center")
+end)
+Game.OnAreaEnter(1, FORD, function(id, owner, unitType)
+    if not Game.IsScenario("Frontier Trial") then return end
+    UI.CompleteObjective("ford")
+    Game.Player(1):LookAt(90, 60)                -- show the player the next goal
+    Game.Player(3):SetDiplomacy(1, "Ally")       -- a neutral player joins you
+    Game.Player(1):SetDiplomacy(3, "Ally")
+end)
+```
+
+Objectives use the usual tools: `UI.Message`, `UI:CreateCounter`, `Sound.Play("Objective")`, `Game.OnSecond`, `Game.OnUnitDied`, `Time.After`, and `p:Win([team])` / `p:Defeat()` to end the match. A large scenario script can live in its own module (`scripts/scenarios/frontier.lua`, loaded with `require("scenarios.frontier")`). The scenario's own triggers from the Scenario Editor keep working next to the script.
+
+Multiplayer: every machine runs the same script and `Game.Scenario()` is the same everywhere (it comes from the lobby settings), so decisions made from game state are the same on every machine; `Win`, `Defeat`, `Add*` and `CreateUnit` are lockstep commands that only one machine sends. Keep `UI.Ask` and button handlers (local to one player) out of the scenario's rules.
+
+Complete example: `wololoader/examples/ScenarioExample/` (villagers, Feudal Age, hold out 10 minutes, defeat when the Town Center falls). It ships no scenario file; `scenarios/HOW_TO.txt` says how to make the "Frontier Trial" it expects.
+
+### Testing quickly
+
+`<game>/wololoader/autostart.json` starts a scenario straight from the main menu (single player):
+
+```json
+{ "scenario": "ScenarioExample/Frontier Trial", "auto_launch": true }
+```
+
+`"Mod/Name"` or just `"Name"`; the extension may be left out (`.aoe2scenario` is tried first). The game shows the scenario's instructions screen first; press OK.

@@ -264,6 +264,21 @@ window.onerror = function(message, source, lineno, colno, error) {
       deleted_civs: state.currentModData.deleted_civs || []
     });
     setDirty(extraDirty.size > 0 || current !== state.snapshot);
+    stateListeners.forEach(fn => { try { fn(current); } catch (e) { console.error(e); } });
+  }
+  // studio.js keeps the undo history from these: fn(json of { mod, civs, deleted_civs }) after
+  // every change check (editors call checkDirty() after each edit).
+  const stateListeners = [];
+
+  // Puts a state from the undo history back (studio.js). Same path as Revert: the objects are
+  // replaced and the open editors redraw from them.
+  function applyModState(json) {
+    if (!state.currentModData) return;
+    const r = JSON.parse(json);
+    state.currentModData.mod = r.mod || {};
+    state.currentModData.civs = r.civs || {};
+    state.currentModData.deleted_civs = r.deleted_civs || [];
+    refreshEditor();
   }
 
   function checkDirty() {
@@ -349,48 +364,126 @@ window.onerror = function(message, source, lineno, colno, error) {
     });
   }
 
+  // "3 days ago" style (the mod cards); falls back to the date for old changes.
+  function timeAgo(unixSeconds) {
+    if (!unixSeconds) return '';
+    const sec = Math.max(0, Date.now() / 1000 - unixSeconds);
+    if (sec < 60) return 'just now';
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min} min ago`;
+    const h = Math.floor(min / 60);
+    if (h < 24) return `${h} hour${h === 1 ? '' : 's'} ago`;
+    const d = Math.floor(h / 24);
+    if (d < 30) return `${d} day${d === 1 ? '' : 's'} ago`;
+    return new Date(unixSeconds * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+  }
+
+  // What a mod holds, as short labels for its card (from the /api/mods fields, 0.7.5).
+  function modKinds(m) {
+    const out = [];
+    const civs = (m.civs || []).length;
+    if (civs) out.push(civs === 1 ? 'Civilization' : `${civs} civilizations`);
+    if (m.game_modes) out.push(m.game_modes === 1 ? 'Game mode' : `${m.game_modes} game modes`);
+    if (m.scenarios) out.push(m.scenarios === 1 ? '1 scenario' : `${m.scenarios} scenarios`);
+    if (m.has_scripts) out.push('Scripts');
+    if (m.resources) out.push(m.resources === 1 ? 'Resource' : `${m.resources} resources`);
+    if (m.settings) out.push(m.settings === 1 ? '1 setting' : `${m.settings} settings`);
+    if (m.has_taunts) out.push('Taunts');
+    if (m.has_files) out.push('Game files');
+    return out;
+  }
+
   function modCardHtml(m) {
+    if (m.broken) {
+      return `
+      <div class="mod-tile is-broken" data-broken-folder="${escapeHtml(m.folder)}">
+        <div class="mod-tile-top">
+          <div class="mod-tile-icon is-generated">${generatedIconSvg(m.folder, m.name)}</div>
+          <div class="mod-tile-head">
+            <div class="mod-tile-name">${escapeHtml(m.name)}</div>
+            <div class="mod-tile-meta">mods/${escapeHtml(m.folder)}</div>
+          </div>
+        </div>
+        <p class="mod-tile-broken"><b>mod.json cannot be read.</b> ${escapeHtml(m.broken)}</p>
+        <div class="mod-tile-foot">
+          <button type="button" class="btn btn-wood btn-xs" data-open-broken="${escapeHtml(m.folder)}">Open folder</button>
+          <span class="mod-tile-hint">Fix the file in a text editor, then press Refresh.</span>
+        </div>
+      </div>`;
+    }
     const enabled = m.enabled !== false;
-    const civCount = (m.civs || []).length;
     const changed = m.modified ? formatDate(m.modified) : '';
-    const tooltip = [m.folder, changed ? `Last changed ${changed}` : ''].filter(Boolean).join(' · ');
+    const kinds = modKinds(m);
+    const tooltip = [`mods/${m.folder}`, changed ? `Last changed ${changed}` : ''].filter(Boolean).join(' · ');
     return `
-      <div class="mod-tile" role="button" tabindex="0" data-folder="${escapeHtml(m.folder)}" title="${escapeHtml(tooltip)}">
+      <div class="mod-tile${enabled ? '' : ' is-off'}" role="button" tabindex="0" data-folder="${escapeHtml(m.folder)}" title="${escapeHtml(tooltip)}">
         <div class="mod-tile-top">
           <div class="mod-tile-icon${m.has_icon ? '' : ' is-generated'}">${modIconHtml(m)}</div>
-          <span class="mod-state ${enabled ? 'on' : 'off'}">${enabled ? 'Enabled' : 'Disabled'}</span>
+          <div class="mod-tile-head">
+            <div class="mod-tile-name">${escapeHtml(m.name)}</div>
+            <div class="mod-tile-meta">v${escapeHtml(m.version || '0.1')}${m.author ? ' &middot; by ' + escapeHtml(m.author) : ''}</div>
+          </div>
+          <span class="seal ${enabled ? 'on' : 'off'}" title="${enabled ? 'Switched on: the game loads it' : 'Switched off: the game skips it'}">${enabled ? 'On' : 'Off'}</span>
         </div>
-        <div class="mod-tile-name">${escapeHtml(m.name)}</div>
-        <div class="mod-tile-meta">
-          <span>v${escapeHtml(m.version || '0.1')}</span>
-          <span>&middot;</span>
-          <span>${civCount} civ${civCount === 1 ? '' : 's'}</span>
+        <p class="mod-tile-desc${m.description ? '' : ' is-empty'}">${m.description ? escapeHtml(m.description) : 'No description yet.'}</p>
+        <div class="mod-tile-foot">
+          <div class="mod-tile-kinds">${kinds.length ? kinds.map(k => `<span class="kind-chip">${escapeHtml(k)}</span>`).join('') : '<span class="kind-chip is-empty">Empty</span>'}</div>
+          ${m.modified ? `<span class="mod-tile-changed">${escapeHtml(timeAgo(m.modified))}</span>` : ''}
         </div>
       </div>`;
   }
 
   // Home screen: one card per mod, or an empty state prompting to create the first mod.
-  // (The server leaves WololoaderBase out of /api/mods.)
+  // (The server leaves WololoaderBase out of /api/mods.) Filter (All / On / Off) and sort order
+  // are remembered in localStorage.
+  const homeView = { filter: getPref('home.filter', 'all'), sort: getPref('home.sort', 'recent') };
+
+  function renderHomeFilters() {
+    const bar = document.getElementById('home-filters');
+    if (!bar) return;
+    const good = state.mods.filter(m => !m.broken);
+    const on = good.filter(m => m.enabled !== false).length;
+    const counts = { all: state.mods.length, on, off: good.length - on };
+    bar.querySelectorAll('[data-filter]').forEach(btn => {
+      const f = btn.dataset.filter;
+      btn.classList.toggle('active', homeView.filter === f);
+      btn.setAttribute('aria-pressed', homeView.filter === f ? 'true' : 'false');
+      const c = btn.querySelector('.filter-count');
+      if (c) c.textContent = counts[f];
+    });
+    const sortSel = document.getElementById('home-sort');
+    if (sortSel) sortSel.value = homeView.sort;
+  }
+
   function renderModCards() {
     const grid = document.getElementById('mods-grid');
     if (!grid) return;
 
     const searchTerm = (document.getElementById('mod-search')?.value || '').toLowerCase().trim();
-    const filtered = state.mods.filter(m =>
-      (m.name || '').toLowerCase().includes(searchTerm) || m.folder.toLowerCase().includes(searchTerm)
+    let filtered = state.mods.filter(m =>
+      (m.name || '').toLowerCase().includes(searchTerm) || m.folder.toLowerCase().includes(searchTerm) ||
+      (m.description || '').toLowerCase().includes(searchTerm) || (m.author || '').toLowerCase().includes(searchTerm)
     );
+    if (homeView.filter === 'on') filtered = filtered.filter(m => !m.broken && m.enabled !== false);
+    if (homeView.filter === 'off') filtered = filtered.filter(m => !m.broken && m.enabled === false);
+    filtered.sort((a, b) => {
+      if (!!a.broken !== !!b.broken) return a.broken ? -1 : 1;
+      if (homeView.sort === 'recent' && (b.modified || 0) !== (a.modified || 0)) return (b.modified || 0) - (a.modified || 0);
+      return (a.name || a.folder).localeCompare(b.name || b.folder);
+    });
 
     const countEl = document.getElementById('home-count');
-    if (countEl) countEl.textContent = `${state.mods.length} installed`;
+    if (countEl) countEl.textContent = `${state.mods.length} in your mods folder`;
+    renderHomeFilters();
 
     if (state.mods.length === 0) {
       grid.innerHTML = `
         <div class="empty-card" style="grid-column: 1 / -1;">
-          <h3 class="empty-card-title">No mods yet</h3>
-          <p class="empty-card-text">Create your first mod to add custom civilizations, units, scripts or taunts.</p>
+          <h3 class="empty-card-title">Your scriptorium is empty</h3>
+          <p class="empty-card-text">Make your first mod: a new civilization, a game mode, buttons on buildings, a script... Scriptorium walks you through it.</p>
           <div class="empty-card-actions">
-            <button type="button" class="btn btn-save btn-sm" id="btn-empty-new-mod">+ New mod</button>
-            <button type="button" class="btn btn-wood btn-sm" id="btn-empty-open-hub">Browse Mod Hub</button>
+            <button type="button" class="btn btn-save btn-sm" id="btn-empty-new-mod">Make a mod</button>
+            <button type="button" class="btn btn-wood btn-sm" id="btn-empty-open-hub">Browse the Mod Hub</button>
           </div>
         </div>`;
       grid.querySelector('#btn-empty-new-mod')?.addEventListener('click', openNewModModal);
@@ -398,19 +491,34 @@ window.onerror = function(message, source, lineno, colno, error) {
       return;
     }
 
+    const newTile = !searchTerm && homeView.filter === 'all'
+      ? `<button type="button" class="mod-tile mod-tile-new" id="tile-new-mod">
+           <span class="mod-tile-plus" aria-hidden="true">+</span>
+           <span class="mod-tile-new-title">Make a new mod</span>
+           <span class="mod-tile-new-sub">Civilization, game mode, buttons, scripts...</span>
+         </button>`
+      : '';
+
     if (filtered.length === 0) {
-      grid.innerHTML = '<p class="mods-grid-note">No mods match your search.</p>';
+      grid.innerHTML = `<p class="mods-grid-note">No mods match${searchTerm ? ` "${escapeHtml(searchTerm)}"` : ' this filter'}.</p>`;
       return;
     }
 
-    grid.innerHTML = filtered.map(modCardHtml).join('');
+    grid.innerHTML = newTile + filtered.map(modCardHtml).join('');
     hydrateModIcons(grid);
+    grid.querySelector('#tile-new-mod')?.addEventListener('click', openNewModModal);
 
     grid.querySelectorAll('.mod-tile[data-folder]').forEach(el => {
       const open = () => loadMod(el.dataset.folder);
       el.addEventListener('click', open);
       el.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); }
+      });
+    });
+    grid.querySelectorAll('[data-open-broken]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        api('/api/open-folder', { method: 'POST', body: { folder: btn.dataset.openBroken } })
+          .catch(err => showToast('Could not open the folder: ' + err.message, 'error'));
       });
     });
   }
@@ -823,84 +931,256 @@ window.onerror = function(message, source, lineno, colno, error) {
   // ==========================================================================
   // Modals & New Mod
   // ==========================================================================
-  function openNewModModal() {
+  // The kinds of mod the New mod wizard offers. studio.js (ScStudio.startKind) adds the first
+  // piece of each after the mod is created; every kind can be mixed with the others later.
+  const MOD_KINDS = [
+    { id: 'civ', title: 'Civilization', text: 'A new civ with its own name, bonuses, units and tech tree, or changes to a civ of the game.',
+      icon: '<path d="M6 4h12v7c0 5-3 8-6 9-3-1-6-4-6-9z"/><path d="M9 9h6M12 6v9"/>' },
+    { id: 'game_mode', title: 'Game mode', text: 'A new entry in the lobby\'s Game Mode list, with its own rules in a script.',
+      icon: '<path d="M5 21V4"/><path d="M5 4h12l-2.5 4.5L17 13H5"/>' },
+    { id: 'buttons', title: 'Building buttons', text: 'New buttons on the Town Center, Market or any building that run your code.',
+      icon: '<rect x="4" y="4" width="7" height="7" rx="1"/><rect x="13" y="4" width="7" height="7" rx="1"/><rect x="4" y="13" width="7" height="7" rx="1"/><path d="M16.5 14v5M14 16.5h5"/>' },
+    { id: 'script', title: 'Script', text: 'Things that happen during the game: events, messages, gifts, waves. With nodes or Lua.',
+      icon: '<path d="M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/>' },
+    { id: 'scenario', title: 'Scenario', text: 'A map with its own story, made in the game\'s Scenario Editor, with objectives in a script.',
+      icon: '<path d="M4 5c3-2 6 2 8 0s5-2 8 0v14c-3-2-6 2-8 0s-5-2-8 0z"/><path d="M12 5v14"/>' },
+    { id: 'resource', title: 'Resource', text: 'A new resource like Faith or Honor, shown in the top bar and used in costs and scripts.',
+      icon: '<path d="M12 2l8 7-8 13-8-13z"/><path d="M4 9h16"/>' },
+    { id: 'taunts', title: 'Taunts and sounds', text: 'New chat taunts (type a number to play them) and sounds.',
+      icon: '<path d="M11 5L6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 010 7M18.5 5.5a9 9 0 010 13"/>' },
+    { id: 'files', title: 'Replace game files', text: 'Your own pictures, maps, AI scripts or sounds in place of the game\'s, or new ones.',
+      icon: '<path d="M4 7a2 2 0 012-2h4l2 2h6a2 2 0 012 2v8a2 2 0 01-2 2H6a2 2 0 01-2-2z"/><path d="M12 11v5M9.5 13.5h5"/>' },
+    { id: 'empty', title: 'Start empty', text: 'Just the mod folder. Add anything later from the mod\'s Overview.',
+      icon: '<path d="M5 3h11l3 3v15H5z"/>' }
+  ];
+
+  // Folder the server makes from a name (api.c handle_post_mods): letters, digits, _ - and spaces.
+  function folderFromName(name) {
+    return String(name || '').replace(/[^A-Za-z0-9_\- ]/g, '').replace(/ +$/, '') || 'Mod';
+  }
+
+  // Guided New mod: 1) what to make, 2) name, author, description and icon with a live preview of
+  // the card the in-game Mods screen will show. Then the mod is created and opened, and its first
+  // piece is started (studio.js). preset: { kind } skips step 1.
+  function openNewModModal(preset) {
     const modal = document.getElementById('modal-container');
     if (!modal) return;
-    // the preview shows the generated icon for the name typed so far, until a picture is chosen
-    const previewFor = (name) => generatedIconSvg(name.replace(/[^A-Za-z0-9_\- ]/g, ''), name);
-    modal.innerHTML = `
-      <div class="modal-dialog">
-        <div class="modal-header">
-          <h4 class="modal-title">Create New Mod</h4>
-          <button class="btn-modal-close" id="modal-btn-close">&times;</button>
-        </div>
-        <div class="modal-body">
-          <div class="form-group">
-            <label for="new-mod-name-input">Mod Name <span class="required">*</span></label>
-            <input type="text" id="new-mod-name-input" class="form-input" placeholder="e.g. Roman Empire" autofocus>
-          </div>
-          <details class="sc-advanced">
-            <summary>Custom icon (optional — a shield is generated by default)</summary>
-            <div class="sc-advanced-body">
-              ${iconPickerHtml(previewFor(''))}
+    const wiz = { step: preset && preset.kind ? 2 : 1, kind: (preset && preset.kind) || 'civ', picked: null, busy: false };
+    const draft = { name: '', author: getPref('author', ''), description: '' };
+    const previewIcon = () => generatedIconSvg(folderFromName(draft.name.trim()), draft.name.trim() || 'New mod');
+    let pickedUrl = null;
+
+    const kindTiles = () => MOD_KINDS.map(k => `
+      <button type="button" class="kind-tile${wiz.kind === k.id ? ' selected' : ''}" data-kind="${k.id}" aria-pressed="${wiz.kind === k.id}">
+        <svg class="kind-tile-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${k.icon}</svg>
+        <span class="kind-tile-title">${escapeHtml(k.title)}</span>
+        <span class="kind-tile-text">${escapeHtml(k.text)}</span>
+      </button>`).join('');
+
+    function nameProblem() {
+      const name = draft.name.trim();
+      if (!name) return 'Give your mod a name.';
+      if (!/[A-Za-z0-9]/.test(name)) return 'Use at least one letter or digit (the folder name is made from them).';
+      if (name.length > 60) return 'Keep the name under 60 characters.';
+      const folder = folderFromName(name).toLowerCase();
+      if (state.mods.some(m => m.folder.toLowerCase() === folder)) return `A mod folder "${folderFromName(name)}" already exists. Pick another name.`;
+      return '';
+    }
+
+    function previewCard() {
+      const kind = MOD_KINDS.find(k => k.id === wiz.kind);
+      return `
+        <div class="ingame-card">
+          <div class="ingame-card-top">
+            <div class="ingame-card-icon">${pickedUrl ? `<img src="${pickedUrl}" alt="">` : previewIcon()}</div>
+            <div>
+              <div class="ingame-card-name">${escapeHtml(draft.name.trim() || 'Your mod')}</div>
+              <div class="ingame-card-meta">by ${escapeHtml(draft.author.trim() || 'you')} &middot; version 0.1${kind && kind.id !== 'empty' ? ' &middot; ' + escapeHtml(kind.title.toLowerCase()) : ''}</div>
             </div>
-          </details>
-        </div>
-        <div class="modal-footer">
-          <button class="btn btn-secondary btn-sm" id="modal-btn-cancel">Cancel</button>
-          <button class="btn btn-gold btn-sm" id="modal-btn-create">Create Mod</button>
-        </div>
-      </div>
-    `;
-    modal.style.display = 'flex';
+            <span class="seal on">On</span>
+          </div>
+          <p class="ingame-card-desc">${escapeHtml(draft.description.trim() || 'Your description shows here, on the Mods screen of the game.')}</p>
+        </div>`;
+    }
 
-    const close = () => { modal.style.display = 'none'; modal.innerHTML = ''; };
-    modal.querySelector('#modal-btn-close').onclick = close;
-    modal.querySelector('#modal-btn-cancel').onclick = close;
+    function render() {
+      const kind = MOD_KINDS.find(k => k.id === wiz.kind) || MOD_KINDS[0];
+      const steps = `<ol class="wizard-steps"><li class="${wiz.step === 1 ? 'current' : 'done'}">What to make</li><li class="${wiz.step === 2 ? 'current' : ''}">Name and look</li></ol>`;
+      let body;
+      if (wiz.step === 1) {
+        body = `<p class="wizard-lead">What would you like to make? You can add the other kinds to the same mod later.</p>
+          <div class="kind-grid">${kindTiles()}</div>`;
+      } else {
+        const problem = draft.name ? nameProblem() : '';
+        body = `
+          <div class="wizard-two">
+            <div class="wizard-form">
+              <div class="form-group">
+                <label for="new-mod-name-input">Name <span class="required">*</span></label>
+                <input type="text" id="new-mod-name-input" class="form-input${problem ? ' is-invalid' : ''}" maxlength="60" placeholder="e.g. Roman Empire" value="${escapeHtml(draft.name)}" autocomplete="off">
+                <p class="field-help${problem ? ' is-error' : ''}" id="new-mod-name-help">${problem ? escapeHtml(problem) : `Folder: <code>mods/${escapeHtml(folderFromName(draft.name.trim() || 'My Mod'))}</code>`}</p>
+              </div>
+              <div class="form-group">
+                <label for="new-mod-author-input">Author</label>
+                <input type="text" id="new-mod-author-input" class="form-input" maxlength="60" placeholder="Your name or nickname" value="${escapeHtml(draft.author)}" autocomplete="off">
+              </div>
+              <div class="form-group">
+                <label for="new-mod-desc-input">Short description</label>
+                <textarea id="new-mod-desc-input" class="form-textarea" rows="3" maxlength="400" placeholder="One or two sentences: what does your mod add?">${escapeHtml(draft.description)}</textarea>
+                <p class="field-help" id="new-mod-desc-help">Shown on the in-game Mods screen and in the Mod Hub.</p>
+              </div>
+              <details class="sc-advanced">
+                <summary>Icon (optional: a coat of arms is made from the name)</summary>
+                <div class="sc-advanced-body">${iconPickerHtml(previewIcon())}</div>
+              </details>
+            </div>
+            <aside class="wizard-preview">
+              <div class="wizard-preview-label">On the Mods screen</div>
+              <div id="wizard-preview-card">${previewCard()}</div>
+              <div class="wizard-next">
+                <div class="wizard-preview-label">Next</div>
+                <p>${escapeHtml(KIND_NEXT[kind.id] || '')}</p>
+              </div>
+            </aside>
+          </div>`;
+      }
+      modal.innerHTML = `
+        <div class="modal-dialog dialog-wizard" role="dialog" aria-modal="true" aria-label="Make a new mod">
+          <div class="modal-header">
+            <h4 class="modal-title">Make a new mod</h4>
+            ${steps}
+            <button class="btn-modal-close" id="modal-btn-close" aria-label="Close">&times;</button>
+          </div>
+          <div class="modal-body">${body}</div>
+          <div class="modal-footer">
+            ${wiz.step === 2 && !(preset && preset.kind) ? '<button class="btn btn-ghost btn-sm" id="wiz-back">&lsaquo; Back</button>' : ''}
+            <span class="modal-footer-space"></span>
+            <button class="btn btn-secondary btn-sm" id="modal-btn-cancel">Cancel</button>
+            ${wiz.step === 1
+              ? '<button class="btn btn-gold btn-sm" id="wiz-next">Next &rsaquo;</button>'
+              : `<button class="btn btn-gold btn-sm" id="modal-btn-create"${wiz.busy ? ' disabled' : ''}>${wiz.busy ? 'Creating...' : 'Create mod'}</button>`}
+          </div>
+        </div>`;
+      modal.style.display = 'flex';
+      bind();
+    }
 
-    const input = modal.querySelector('#new-mod-name-input');
-    let picked = null;
-    input.addEventListener('input', () => {
-      if (!picked) modal.querySelector('#icon-picker-preview').innerHTML = previewFor(input.value.trim());
-    });
-    bindIconPicker(modal, blob => {
-      picked = blob;
-      if (!blob) modal.querySelector('#icon-picker-preview').innerHTML = previewFor(input.value.trim());
-    });
+    const close = () => { modal.style.display = 'none'; modal.innerHTML = ''; if (pickedUrl) URL.revokeObjectURL(pickedUrl); };
 
-    const create = async () => {
-      const name = input.value.trim();
-      if (!name) {
-        showToast('Please enter a mod name', 'error');
+    function refreshPreview() {
+      const card = modal.querySelector('#wizard-preview-card');
+      if (card) card.innerHTML = previewCard();
+      const help = modal.querySelector('#new-mod-name-help');
+      const input = modal.querySelector('#new-mod-name-input');
+      const problem = draft.name ? nameProblem() : '';
+      if (help) {
+        help.classList.toggle('is-error', !!problem);
+        help.innerHTML = problem ? escapeHtml(problem) : `Folder: <code>mods/${escapeHtml(folderFromName(draft.name.trim() || 'My Mod'))}</code>`;
+      }
+      if (input) input.classList.toggle('is-invalid', !!problem);
+      if (!wiz.picked) {
+        const pv = modal.querySelector('#icon-picker-preview');
+        if (pv) pv.innerHTML = previewIcon();
+      }
+    }
+
+    function bind() {
+      modal.querySelector('#modal-btn-close').onclick = close;
+      modal.querySelector('#modal-btn-cancel').onclick = close;
+      modal.querySelector('#wiz-back')?.addEventListener('click', () => { wiz.step = 1; render(); });
+      modal.querySelector('#wiz-next')?.addEventListener('click', () => { wiz.step = 2; render(); modal.querySelector('#new-mod-name-input')?.focus(); });
+      modal.querySelectorAll('.kind-tile').forEach(tile => {
+        tile.addEventListener('click', () => {
+          wiz.kind = tile.dataset.kind;
+          modal.querySelectorAll('.kind-tile').forEach(t => {
+            t.classList.toggle('selected', t === tile);
+            t.setAttribute('aria-pressed', t === tile ? 'true' : 'false');
+          });
+        });
+        tile.addEventListener('dblclick', () => { wiz.kind = tile.dataset.kind; wiz.step = 2; render(); modal.querySelector('#new-mod-name-input')?.focus(); });
+      });
+      if (wiz.step !== 2) { modal.querySelector('.kind-tile.selected')?.focus(); return; }
+      const nameIn = modal.querySelector('#new-mod-name-input');
+      nameIn.addEventListener('input', () => { draft.name = nameIn.value; refreshPreview(); });
+      modal.querySelector('#new-mod-author-input').addEventListener('input', (e) => { draft.author = e.target.value; refreshPreview(); });
+      modal.querySelector('#new-mod-desc-input').addEventListener('input', (e) => {
+        draft.description = e.target.value;
+        const help = modal.querySelector('#new-mod-desc-help');
+        const amp = draft.description.includes('&');
+        help.classList.toggle('is-warn', amp);
+        help.textContent = amp ? 'The game cannot show "&": write "and" instead.' : 'Shown on the in-game Mods screen and in the Mod Hub.';
+        refreshPreview();
+      });
+      [nameIn, modal.querySelector('#new-mod-author-input')].forEach(el => el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); create(); }
+      }));
+      bindIconPicker(modal, blob => {
+        wiz.picked = blob;
+        if (pickedUrl) URL.revokeObjectURL(pickedUrl);
+        pickedUrl = blob ? URL.createObjectURL(blob) : null;
+        refreshPreview();
+      });
+      modal.querySelector('#modal-btn-create').onclick = create;
+    }
+
+    async function create() {
+      if (wiz.busy) return;
+      draft.name = (modal.querySelector('#new-mod-name-input')?.value || draft.name);
+      const problem = nameProblem();
+      if (problem) {
+        refreshPreview();
+        const help = modal.querySelector('#new-mod-name-help');
+        if (help) { help.classList.add('is-error'); help.textContent = problem; }
+        modal.querySelector('#new-mod-name-input')?.focus();
         return;
       }
+      const name = draft.name.trim();
+      wiz.busy = true;
+      const btn = modal.querySelector('#modal-btn-create');
+      if (btn) { btn.disabled = true; btn.textContent = 'Creating...'; }
       try {
-        const res = await api('/api/mods', {
-          method: 'POST',
-          body: { name }
-        });
-        {
+        const res = await api('/api/mods', { method: 'POST', body: { name } });
+        try {
           // No pick: save the generated shield, so the in-game Mods screen shows it too.
-          try {
-            await saveModIcon(res.folder, picked || await generatedIconPng(res.folder, name));
-          } catch (err) {
-            showToast('Mod created, but the icon could not be saved: ' + err.message, 'error', 6000);
-          }
+          await saveModIcon(res.folder, wiz.picked || await generatedIconPng(res.folder, name));
+        } catch (err) {
+          showToast('Mod created, but the icon could not be saved: ' + err.message, 'error', 6000);
         }
+        if (draft.author.trim()) setPref('author', draft.author.trim());
         close();
-        showToast(`Created mod "${name}"!`);
         await refreshModsList();
-        loadMod(res.folder);
+        await loadMod(res.folder);
+        // author and description go into mod.json like any other edit, then saved at once
+        if (state.currentModData && (draft.author.trim() || draft.description.trim())) {
+          state.currentModData.mod.author = draft.author.trim();
+          state.currentModData.mod.description = draft.description.trim();
+          await saveMod({ silent: true });
+          renderModHeader();
+        }
+        showToast(`"${name}" is ready in mods/${res.folder}`, 'success');
+        if (window.ScStudio) window.ScStudio.startKind(wiz.kind);
       } catch (err) {
-        showToast('Failed to create mod: ' + err.message, 'error');
+        wiz.busy = false;
+        if (btn) { btn.disabled = false; btn.textContent = 'Create mod'; }
+        showToast('Could not create the mod: ' + err.message, 'error', 6000);
       }
-    };
+    }
 
-    modal.querySelector('#modal-btn-create').onclick = create;
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') create();
-    });
+    render();
+    if (wiz.step === 2) modal.querySelector('#new-mod-name-input')?.focus();
   }
+
+  const KIND_NEXT = {
+    civ: 'Scriptorium opens the new civilization: pick the civ it is based on, then add bonuses, units and a unique unit.',
+    game_mode: 'You pick a ready-made game mode to start from (Co-op Survival, Clash Attack, Custom Rules) or an empty one.',
+    buttons: 'A script with one example button on the Town Center opens. Change its text and what it does, then test it.',
+    script: 'A visual script opens: connect an event (like "game starts") to actions (like "give gold").',
+    scenario: 'You pick a scenario you saved in the game\'s Scenario Editor; Scriptorium copies it into the mod. Then test it and add objectives.',
+    resource: 'You name the new resource and pick its icon; it then shows in the top bar of the game.',
+    taunts: 'You add your first sound file and choose the number players type in chat to play it.',
+    files: 'The Files page opens: add pictures, maps or sounds; files with the game\'s paths replace the game\'s own.',
+    empty: 'The mod\'s Overview opens, where you can add anything.'
+  };
 
   // ==========================================================================
   // Save, Validate, Revert Actions
@@ -949,14 +1229,19 @@ window.onerror = function(message, source, lineno, colno, error) {
     if (await saveMod({ silent: true })) showToast('All changes saved', 'success');
   }
 
+  // "Check": builds the mod's civs into a dat in a temp folder (POST /api/validate) without
+  // touching the mod. The result stays on the Overview (state.lastCheck) until the next change.
   async function validateMod() {
-    if (!state.currentModFolder || !state.currentModData) return;
+    if (!state.currentModFolder || !state.currentModData) return null;
 
     const valBtn = document.getElementById('btn-validate');
     if (valBtn) {
       valBtn.disabled = true;
-      valBtn.querySelector('span').textContent = 'Validating...';
+      valBtn.querySelector('span').textContent = 'Checking...';
     }
+    const chkBtn = document.getElementById('btn-check');
+    if (chkBtn) chkBtn.classList.add('is-busy');
+    let result = null;
 
     try {
       const payload = {
@@ -971,20 +1256,28 @@ window.onerror = function(message, source, lineno, colno, error) {
         body: payload
       });
 
+      result = { folder: state.currentModFolder, ok: !!res.ok, error: res.error || '', civs: res.civs_built || 0, at: Date.now(), state: JSON.stringify({ mod: payload.mod, civs: payload.civs, deleted_civs: payload.deleted_civs }) };
       if (res.ok) {
-        showToast(`Validation Passed! Built ${res.civs_built || 1} civilization(s) with zero errors.`, 'success', 5000);
+        const n = res.civs_built || 0;
+        showToast(n ? `Check passed: ${n} civilization${n === 1 ? '' : 's'} built without errors.` : 'Check passed: mod.json and the civilization files are fine.', 'success', 5000);
       } else {
-        showToast(`Validation Failed: ${res.error || 'Unknown error'}`, 'error', 7000);
+        showToast(`Check found a problem: ${res.error || 'unknown error'}`, 'error', 8000);
       }
     } catch (err) {
-      showToast('Validation failed: ' + err.message, 'error');
+      result = { folder: state.currentModFolder, ok: false, error: err.message, civs: 0, at: Date.now(), state: '' };
+      showToast('Check could not run: ' + err.message, 'error');
     } finally {
       if (valBtn) {
         valBtn.disabled = false;
-        valBtn.querySelector('span').textContent = 'Validate';
+        valBtn.querySelector('span').textContent = 'Check (build test)';
       }
+      if (chkBtn) chkBtn.classList.remove('is-busy');
     }
+    state.lastCheck = result;
+    checkListeners.forEach(fn => { try { fn(result); } catch (e) { console.error(e); } });
+    return result;
   }
+  const checkListeners = [];
 
   function revertMod() {
     if (!state.isDirty || !state.snapshot) return;
@@ -1016,7 +1309,23 @@ window.onerror = function(message, source, lineno, colno, error) {
   function setupEventListeners() {
     // Editor top bar & Home primary CTA
     document.getElementById('btn-back-mods')?.addEventListener('click', goHome);
-    document.getElementById('btn-new-mod')?.addEventListener('click', openNewModModal);
+    document.getElementById('btn-new-mod')?.addEventListener('click', () => openNewModModal());
+    // Home filters (All / On / Off) and sort order
+    document.querySelectorAll('#home-filters [data-filter]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        homeView.filter = btn.dataset.filter;
+        setPref('home.filter', homeView.filter);
+        renderModCards();
+      });
+    });
+    document.getElementById('home-sort')?.addEventListener('change', (e) => {
+      homeView.sort = e.target.value === 'name' ? 'name' : 'recent';
+      setPref('home.sort', homeView.sort);
+      renderModCards();
+    });
+    document.getElementById('btn-home-refresh')?.addEventListener('click', () => {
+      refreshModsList().catch(err => showToast('Could not read the mods folder: ' + err.message, 'error'));
+    });
 
     // Dropdown "More" menus across the app
     document.addEventListener('click', (e) => {
@@ -1117,8 +1426,20 @@ window.onerror = function(message, source, lineno, colno, error) {
   window.Scriptorium = {
     state, api, loadMod, saveMod, refreshModsList, showToast, showConfirm,
     escapeHtml, generatedIconSvg,
-    setDirty, checkDirty, showPane, goHome, showHome,
+    // basic.js marks edits with setDirty(true): the undo history (studio.js) hears those too
+    setDirty(isDirty) {
+      setDirty(isDirty);
+      if (!state.currentModData || !stateListeners.length) return;
+      const current = JSON.stringify({ mod: state.currentModData.mod, civs: state.currentModData.civs, deleted_civs: state.currentModData.deleted_civs || [] });
+      stateListeners.forEach(fn => { try { fn(current); } catch (e) { console.error(e); } });
+    },
+    checkDirty, showPane, goHome, showHome,
     setExtraDirty, onSave, onRevert, saveAll,
+    // 0.7.5 (studio.js): wizard, checks, undo history, icons
+    openNewModModal, validateMod, openChangeIconDialog, openDetailsDialog, renderModHeader,
+    modIconHtml, hydrateModIcons, applyModState, timeAgo, modKinds, MOD_KINDS,
+    onStateChange(fn) { stateListeners.push(fn); },
+    onCheck(fn) { checkListeners.push(fn); },
     getPref, setPref, wireDisclosures,
     refresh: refreshEditor,
     onModLoaded(fn) { listeners.push(fn); },

@@ -2,7 +2,7 @@
 #pragma once
 #include <windows.h>
 
-#define WOLOLOADER_VERSION "0.7.4"
+#define WOLOLOADER_VERSION "0.8.0"
 #define WL_MAX_MODS 256
 
 typedef struct {
@@ -55,6 +55,9 @@ void wl_mods_return_from_hub(int mods_changed);
 void wl_mods_check_updates(void);   // background Mod Hub check for the update badges
 int wl_mods_is_readonly_open(void);
 
+// ui_stats.c: Game.SetModeStats table as an extra tab on the statistics screen
+void wl_install_mode_stats(void);
+
 // ui_hub.c
 void wl_hub_open(void *return_screen, int readonly);
 
@@ -64,6 +67,8 @@ int wl_game_inflate_raw_bounded(const unsigned char *in, size_t in_len, size_t m
 
 // iconcache.c: scaled PNG caching for mod icons (WIC)
 const char *wl_icon_scaled(const char *src_png, const char *mod_id, int size);
+// Same cache for any picture: scaled into w x h (aspect kept, centred), <root>\cache\icons\<key>_<w>x<h>.png.
+const char *wl_image_scaled(const char *src_png, const char *key, int w, int h);
 
 // shell.c
 void wl_open_folder(const char *path);
@@ -94,8 +99,6 @@ int wl_overflow_owns(void *player);   // is this the list's player object?
 // selpanel.c: "Selected: N (+M)" label on the multi-selection panel
 void wl_install_selpanel(void);
 
-// mpguard.c: warns when entering multiplayer with mods active
-void wl_install_mp_guard(void);
 
 // mpcheck.c: lobby mod compatibility check via lobby chat
 void wl_install_mp_check(void);
@@ -131,9 +134,21 @@ void wl_ui_set_map_capture(int on);
 void wl_ui_set_unit_control_disabled(int off);
 int wl_ui_request_restart(void);
 void wl_script_event_map_click(float tx, float ty, int button);
+void wl_script_event_group_order(float x, float y, const int *ids, int n);   // orders.c -> Lua Game.OnGroupOrder
+int wl_orders_tag(int id, int group);   // orders.c: mark a unit of the local player (group 0 = unmark)
+int wl_orders_group_of(int id);
+void wl_orders_clear(void);
+void wl_orders_frame(void);
+void wl_install_orders(void);
 void wl_script_clear_session(void);
 int wl_gamecmd_in_defeat(void);
 int wl_play_sfx_file(const char *path);
+int wl_play_sfx_file_for(const char *path, int ms);   // stopped after ms (real time)
+int wl_music_play(const char *path, int loop);       // Music channel, mutes the game's soundtrack (luagame.c)
+void wl_music_stop(void);
+void wl_sound_end_match(void);
+int wl_music_play_list(const char *const *paths, int n, int loop, int shuffle);   // luagame.c: playlist on the Music channel
+int wl_gamemode_music_start(void);   // gamemodes.c: the running mode's mod.json "music" (match start); 1 playing, 0 retry, -1 none   // luagame.c: the match is over: scripts' music and sound files end
 
 // hotreload.c: Level 2 mod hot reload at the main menu (World == NULL)
 void wl_install_hotreload(void);
@@ -157,6 +172,9 @@ void wl_script_restart(void); // full reload of all mod scripts (hotreload.c)
 void wl_script_set_reload_mods(int (*fn)(char *msg, size_t cap));
 void wl_script_event(const char *name);
 void wl_script_event_int(const char *name, int arg);
+void wl_script_console_command(const char *name, int arg, int pid);   // every machine, from gamecmd.c
+int wl_cmd_console(const char *name, int arg);                        // lockstep packet (gamecmd.c)
+int wl_mp_is_host(void);                                             // host of the last MP lobby (mpcheck.c)
 // Plug the game-side UI in later; until then wl.message/wl.dialog only log.
 void wl_script_set_ui(void (*message)(const char *), void (*dialog)(const char *));
 // chat: sender may be NULL; player 1..8 = that player's colour, 0 = default.
@@ -169,6 +187,10 @@ void wl_script_ask_answer(int token, int answer);
 void wl_script_frame(DWORD now_ms);
 // New game / game screen gone: drops all timers, waiting coroutines and open asks.
 void wl_script_game_reset(DWORD now_ms);
+// savegame.c: mod script state (Game.State) in saved game files; around the game_start event
+void wl_install_savegame(void);
+void wl_savegame_begin_match(void);   // before game_start: fresh / restored Game.State
+void wl_savegame_after_start(void);   // after game_start: Game.OnLoad of a loaded game
 void wl_script_set_sound(void (*sound)(int id));
 // resources.c: custom resources registry (cache\resources.txt), <cost> tooltip & error text hooks
 #define WL_CUSTOM_RES_FIRST 211
@@ -217,6 +239,7 @@ int  wl_resbar_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp, int active, int s
 void wl_resbar_reset(void);
 
 // Read-only game state for Lua (gameapi.c; script.c uses it through this table)
+#include "fastq.h"
 typedef struct { int id; float x, y; int cls; int building; int type; int owner; int state; } WlUnitInfo;  // state: [unit+0x4c], 2 = ready (a building: finished)
 typedef struct {
     int (*local_player)(void);
@@ -246,9 +269,29 @@ typedef struct {
     int (*attack_unit)(int unit_id, int target_id);                  // game order (attack) command
     const WlGatherDef *(*gather_by_key)(const char *key, const char *prefer_mod); // cache/gather.txt lookup
     int (*free_spot)(float x, float y, int radius, float *ox, float *oy);  // nearest tile with no tree/mine/building
+    int (*remove_unit)(int unit_id);                                 // remove at once: no death, rubble or sound
+    // Fast queries (fastq.h): every living object of a player, no cap. lists: 1 = the normal list,
+    // 2 = the list kept apart (flags, revealers), 3 = both. Writes at most `max` records and
+    // returns how many there are (call again with a bigger buffer when it is more than `max`).
+    int (*scan)(int pid, int lists, WlUnitRec *out, int max);
+    // uniticon.c: <root>\cache\uniticons\<file>.png of a unit type's game icon, NULL if none
+    const char *(*unit_icon)(int type_id);
+    // Map tiles (gameapi.c ga_terrain): terrain id and elevation of every tile, row by row
+    // (index y * w + x). Returns w * h (nothing written when it is more than `max`), 0 = no map.
+    int (*terrain)(unsigned char *terr, unsigned char *elev, int max, int *w, int *h);
+    // Where a player started: the Town Center a mode's "player_start" removed at game start
+    // (gamemodes.c). 0 = not known.
+    int (*start_pos)(int pid, float *x, float *y);
+    // 1 = a computer player ([player+8] == 3, the test of 0x74e020 is_computer), 0 = human / none
+    int (*is_computer)(int pid);
+    int (*unit_attr)(int pid, int type, int attr, float value, int op);   // wl_cmd_attr (gamecmd.c)
+    // Scenario helpers (gameapi.c, the same game calls as the trigger effects Change View / Change Diplomacy):
+    int (*look_at)(int pid, float x, float y);                       // scroll that player's view, 1 done
+    int (*set_diplomacy)(int pid, int target, int stance);           // 0 ally, 1 neutral, 3 enemy; 1 sent
 } WlGameApi;
 void wl_script_set_game(const WlGameApi *api);
 const WlGameApi *wl_game_api(void);
+void wl_gameapi_new_game(void);   // gameapi.c: a game started, drop the Game.FreeSpot snapshot
 // counter: text of the on-screen counter line, NULL = hide (wl.counter).
 void wl_script_set_counter(void (*counter)(const char *text));
 // counter.c: the on-screen counter line (countdown-clock panel 9)
@@ -297,6 +340,12 @@ int wl_cmd_set_resource(int pid, int res, float amount);
 int wl_cmd_research(int pid, int tech);
 int wl_cmd_spawn(int pid, int type, float x, float y);
 int wl_cmd_delete(int unit_id);
+int wl_cmd_attr(int pid, int type, int attr, float value, int op);   // gamecmd.c: unit type attribute (0 set, 1 add, 2 mul)
+int wl_cmd_remove(int unit_id);            // Lua Unit:Remove(): marked packet, every machine removes it (gamecmd.c)
+int wl_spawn_spot(void *master, float x, float y, float *ox, float *oy);   // gameapi.c: free tile for a new unit
+void wl_remove_object_now(void *obj);      // vtable +0x74: gone at once, no death (gamecmd.c; same game point on every machine only)
+void wl_gamemode_clear_enemy_start(void);  // game start: mod.json "player_start" / "enemy_start" remove map start objects (gamemodes.c)
+int wl_gamemode_start_pos(int pid, float *x, float *y);   // where that removed Town Center stood (gamemodes.c)
 int wl_cmd_move(int unit_id, float x, float y);
 int wl_cmd_attack(int unit_id, int target_id);   // game order command 0 (gamecmd.c)
 int wl_cmd_spawn_neutral(int pid, int type, float x, float y);   // never captured by players (gamecmd.c)   // game move command 3 (gamecmd.c)
@@ -307,6 +356,9 @@ void wl_gamecmd_frame(void);   // sends Lua commands queued over the 100/s rate
 void wl_cmd_set_local_ctx(int on);
 // uikit.c: Lua on-screen UI
 void wl_install_uikit(void);
+// zoom.c: camera zoom out (Ctrl+wheel, Ctrl+PageDown/PageUp), rendering only
+void wl_install_zoom(void);
+void wl_zoom_view_point(int *x, int *y);   // screen point -> zoomed map view point
 void wl_install_buildpage(void);   // buildpage.c: villager mod buildings page
 void wl_buildpage_refresh(void);   // buildpage.c: refresh active building command panel (0x6c6490)
 void wl_icons_build(void);          // iconmerge.c: append mod icons to interface SLPs
@@ -343,14 +395,19 @@ typedef struct {
     char cond_name[64];     // condition name (defaults to name)
     char mod[64];           // owning mod id
     int shared;             // Game.AddCommand shared = true: allies of the owner see and use it too
+    char mode[64];          // Game.AddCommand mode = "key": only while that game mode runs ("" = always)
 } WlRuntimeCmd;
 const WlLuaButton *wl_lua_buttons(int *n);   // civs.c: Lua buttons of mod buildings (cache\\commands.txt)
 const WlBuildingCmd *wl_building_commands(int *n);
+#define WL_RT_FORMATION (-2)   // WlRuntimeCmd.building of a mod's formation (Game.AddFormation)
+void wl_formations_place(void *screen);   // buildpage.c: mods' formations next to the game's
 const WlRuntimeCmd *wl_rt_commands(int *n);  // script.c: runtime Game.AddCommand table (length WL_MAX_RT_CMDS)
 void wl_script_set_rt_cmd_string_fn(void (*fn)(int slot, const char *text, const char *help));
 void wl_script_set_buildpage_refresh(void (*fn)(void));
 void wl_script_set_local_ctx_fn(void (*fn)(int on));
 void wl_script_set_cmd_icon_fn(int (*fn)(const char *mod, const char *name));
+struct lua_State;
+void wl_script_set_mode_stats_fn(int (*fn)(struct lua_State *L));   // Game.SetModeStats (modestats.c)
 int wl_script_reload_mod(const char *mod_id, char *err_out, size_t err_cap);
 void wl_script_command(const char *name, int unit_id);   // script.c: Game.OnCommand handlers
 void wl_script_cond_begin_refresh(int unit_id);
@@ -369,6 +426,21 @@ void wl_install_formtab(void);      // formtab.c: Formations page tab button
 void wl_install_no_workshop(void);  // noworkshop.c
 void wl_install_borderless(void);   // borderless.c
 void wl_add_redirect(const char *file_name, const char *path);
+
+// scenarios.c: scenarios shipped by mods (<mod>\scenarios\*.aoe2scenario)
+int wl_is_scenario_file(const char *name);            // .aoe2scenario / .scx / .scx2 / .scn
+int wl_mod_scenario_count(const char *mod_dir);
+void wl_files_add_mod_scenario(const char *mod_dir, const char *file);   // files.c: serve a scenario saved after start
+int wl_is_campaign_file(const char *name);            // .aoe2campaign / .cpx2 / .cpx / .cpn
+int wl_mod_campaign_count(const char *mod_dir);       // <mod>\campaigns\*.aoe2campaign
+void wl_scenario_on_game_start(void);                  // luagame.c, before the game_start event
+const char *wl_scenario_current(void);                 // file name of the running scenario or NULL
+const char *wl_scenario_current_mod(void);             // mod folder that ships it or NULL
+const char *wl_scenario_info(int what);               // 0 = file, 1 = mod (script.c backend)
+int wl_scenario_resolve(const char *spec, char *out, size_t cap);   // "Mod/Name" -> file name
+void wl_scenario_prepare_settings(void *settings, const char *file); // autostart.c
+int wl_scenario_refresh_setup(void *screen, void *settings);        // autostart.c
+void wl_script_set_scenario_fn(const char *(*fn)(int what));        // script.c: 0 = file, 1 = mod
 
 // seltrace.c (only when WL_SELTRACE is defined)
 #ifdef WL_SELTRACE

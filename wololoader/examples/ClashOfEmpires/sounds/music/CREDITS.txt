@@ -1,0 +1,18 @@
+Clash of Empires raid music (played in turn, looping):
+
+battle_march.mp3
+  "Battle March" (short loop, repeated 4x) by PlayOnLoop - https://www.playonloop.com
+  https://opengameart.org/content/battle-march-epic-orchestral-music-loop
+  License: CC-BY 3.0 (https://creativecommons.org/licenses/by/3.0/)
+
+land_of_fearless.mp3
+  "Land of fearless" by Alexander Zhelanov - https://soundcloud.com/alexandr-zhelanov
+  https://opengameart.org/content/land-of-fearless
+  License: CC-BY 4.0 (https://creativecommons.org/licenses/by/4.0/)
+
+heroes_theme.mp3
+  "Heroes Theme" by Alexander Zhelanov - https://soundcloud.com/alexandr-zhelanov
+  https://opengameart.org/content/heroes-theme
+  License: CC-BY 3.0 (https://creativecommons.org/licenses/by/3.0/)
+
+Changes: re-encoded to MP3 and levelled to the same loudness; Battle March repeated 4 times.

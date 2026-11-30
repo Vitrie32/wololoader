@@ -28,6 +28,7 @@
 #include "hubcore.h"
 #include "json.h"
 #include "mdtext.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -228,10 +229,37 @@ static void dl_fail(const char *fmt, const char *detail) {
     InterlockedExchange(&g_dl_state, DL_FAILED);
 }
 
+// Timing of the download, also appended to wololoader\update\update.log: wololoader.log is
+// cleared at the next start, which comes right after an update (a player found the in-game
+// download slow, 2026-11-28, while the same code outside the game took 2.5 s for 4 MB).
+static DWORD g_dl_t0;
+static size_t g_dl_last_mb;
+static void update_log(const char *fmt, ...) {
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    wl_log("update: %s", line);
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s\\update\\update.log", g_wl.root);
+    FILE *f = fopen(path, "a");
+    if (f) {
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        fprintf(f, "%04d-%02d-%02d %02d:%02d:%02d %s\n", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, line);
+        fclose(f);
+    }
+}
+
 static void dl_progress(const char *stage, const char *id, size_t done, size_t total, void *user) {
     (void)stage; (void)id; (void)user;
     InterlockedExchange(&g_dl_done, (LONG)done);
     InterlockedExchange(&g_dl_total, (LONG)total);
+    if (done / 1048576 != g_dl_last_mb || (total && done == total)) {
+        g_dl_last_mb = done / 1048576;
+        update_log("%lu ms: %lu of %lu bytes", GetTickCount() - g_dl_t0, (unsigned long)done, (unsigned long)total);
+    }
 }
 
 // A Wololoader setup: 32-bit PE whose last 8 bytes are the payload magic (installer/wlsetup.c).
@@ -266,9 +294,12 @@ static DWORD WINAPI download_worker(LPVOID arg) {
     DeleteFileA(exe);
     FILE *fp = fopen(part, "wb");
     if (!fp) { dl_fail("cannot write %s", part); return 0; }
-    wl_log("update: downloading %s", g_upd_url);
+    update_log("downloading %s", g_upd_url);
+    g_dl_t0 = GetTickCount();
+    g_dl_last_mb = 0;
     int r = hub_fetch_stream(g_upd_url, SETUP_MAX_BYTES, fp, NULL, NULL, dl_progress, NULL, NULL, err, sizeof err);
     if (fclose(fp) != 0 && r == 0) { r = -1; lstrcpynA(err, "disk write error", sizeof err); }
+    update_log("download %s after %lu ms", r == 0 ? "done" : "failed", GetTickCount() - g_dl_t0);
     if (r != 0) { DeleteFileA(part); dl_fail("download failed: %s", err); return 0; }
     const char *bad = check_setup(part, g_upd_size);
     if (bad) { DeleteFileA(part); dl_fail("%s", bad); return 0; }
@@ -321,6 +352,53 @@ static Tick_t  g_orig_tick;
 static Event_t g_orig_event;
 
 static void *g_text, *g_status, *g_btn_close, *g_btn_update, *g_btn_top;
+
+// Progress bar: a frame (ui\progress_frame.png, 324x22) and PROG_SEGS gold segments
+// (ui\progress_seg.png, 10x14) that are shown one by one (Panel set_visible, vtbl[4]).
+// DrawablePanel recipe as in ui_mods.c panel_from_drawable (FINDINGS "DrawablePanel").
+#define PROG_SEGS                 30
+#define PROG_X                    TEXT_X
+#define PROG_Y                    704
+#define ADDR_LOADER_CHAIN         0xada9f4  // [ptr] ui::ImageFileDrawableLoader
+#define ADDR_LOAD_PNG             0x49f1f0  // thiscall(chain, &out, path), ret 8
+#define ADDR_SCALE_RECT           0x491190  // thiscall(scr, out[4], in[4]), ret 8
+#define ADDR_DRAWABLE_PANEL_CTOR  0x47a5d0  // thiscall(mem, parent, rect[4], drawable), ret 0xc
+#define DRAWABLE_PANEL_SIZE       0x134
+typedef void (__thiscall *LoadPng_t)(void *chain, void **out, const char *path);
+typedef void (__thiscall *ScaleRect_t)(void *screen, int out[4], const int in[4]);
+typedef void *(__thiscall *DrawablePanelCtor_t)(void *mem, void *parent, const int rect[4], void *drawable);
+typedef void (__thiscall *DrawableSetFit_t)(void *drawable, const int *mode);
+static void *g_prog_frame, *g_prog_seg[PROG_SEGS];
+static int g_prog_shown = -1;   // segments visible now (-1 = bar hidden)
+
+static void *add_picture(void *s, const char *name, int x, int y, int w, int h) {
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s\\ui\\%s", g_wl.root, name);
+    void *chain = *(void **)ADDR_LOADER_CHAIN;
+    if (!chain || GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return NULL;
+    void *d = NULL;
+    ((LoadPng_t)ADDR_LOAD_PNG)(chain, &d, path);
+    if (!d) return NULL;
+    int mode[3] = { 1, 1, 1 };
+    ((DrawableSetFit_t)(*(void ***)d)[3])(d, mode);
+    int in_rect[4] = { x, y, w, h }, out_rect[4] = { 0, 0, 0, 0 };
+    ((ScaleRect_t)ADDR_SCALE_RECT)(s, out_rect, in_rect);
+    void *panel = ((New_t)ADDR_GAME_NEW)(DRAWABLE_PANEL_SIZE);
+    if (!panel) return NULL;
+    memset(panel, 0, DRAWABLE_PANEL_SIZE);
+    ((DrawablePanelCtor_t)ADDR_DRAWABLE_PANEL_CTOR)(panel, s, out_rect, d);
+    return panel;
+}
+
+static void panel_set_visible(void *panel, int visible);
+
+// n < 0 hides the whole bar, else shows the frame and n of PROG_SEGS segments.
+static void show_progress(int n) {
+    if (n == g_prog_shown) return;
+    g_prog_shown = n;
+    panel_set_visible(g_prog_frame, n >= 0);
+    for (int i = 0; i < PROG_SEGS; i++) panel_set_visible(g_prog_seg[i], i < n);
+}
 static int   g_shown_dl = -1;       // last DL_* state shown
 static LONG  g_shown_done = -1;
 static int   g_text_has_update;     // the window was built with the release notes
@@ -437,10 +515,11 @@ static void refresh_update_ui(void) {
     switch (s) {
     case DL_RUNNING: {
         LONG total = g_dl_total;
-        if (total > 0) snprintf(msg, sizeof msg, "Downloading v%s: %.1f of %.1f MB...", g_upd_version, done / 1048576.0, total / 1048576.0);
+        if (total > 0) snprintf(msg, sizeof msg, "Downloading v%s: %.1f of %.1f MB (%d%%)", g_upd_version, done / 1048576.0, total / 1048576.0, (int)((double)done * 100 / total));
         else snprintf(msg, sizeof msg, "Downloading v%s: %.1f MB...", g_upd_version, done / 1048576.0);
         set_status(msg);
         panel_set_visible(g_btn_update, 0);
+        show_progress(total > 0 ? (int)((double)done * PROG_SEGS / total) : 0);
         break;
     }
     case DL_READY:
@@ -448,6 +527,7 @@ static void refresh_update_ui(void) {
         set_status(msg);
         button_set_text(g_btn_update, "Quit and update");
         panel_set_visible(g_btn_update, 1);
+        show_progress(-1);
         break;
     case DL_FAILED:
         EnterCriticalSection(&g_cs);
@@ -456,6 +536,7 @@ static void refresh_update_ui(void) {
         set_status(msg);
         button_set_text(g_btn_update, "Update now");
         panel_set_visible(g_btn_update, 1);
+        show_progress(-1);
         break;
     default:
         snprintf(msg, sizeof msg, "Wololoader v%s is out. Update now downloads its setup; it installs after you quit the game.", g_upd_version);
@@ -549,6 +630,11 @@ static void *create_screen(void) {
     g_btn_update = NULL;
     if (g_text_has_update) {
         g_btn_update = add_button(s, "Update now", TEXT_X, 694, 230, 40);
+        g_prog_frame = add_picture(s, "progress_frame.png", PROG_X, PROG_Y, 324, 22);
+        for (int i = 0; i < PROG_SEGS; i++)
+            g_prog_seg[i] = add_picture(s, "progress_seg.png", PROG_X + 12 + i * 10, PROG_Y + 4, 10, 14);
+        g_prog_shown = -2;
+        show_progress(-1);
         g_shown_dl = -1;
         refresh_update_ui();
     } else {

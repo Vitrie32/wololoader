@@ -40,6 +40,9 @@
 // All players need this Wololoader (marked packets mean nothing to a vanilla game); the lobby
 // CRC check already keeps players with different mods/data apart.
 #include "wololoader.h"
+#include "cmdq.h"
+#include "anticheat.h"
+#include <stdio.h>
 
 #define RDP(p, o) (*(void **)((char *)(p) + (o)))
 #define RD32(p, o) (*(DWORD *)((char *)(p) + (o)))
@@ -52,6 +55,12 @@
 #define WL_MARK_DEFEAT 0x5d    /* ']': defeat player via RGE_Player::loss_if_game_on (0x750580) */
 #define WL_MARK_WIN 0x5e       /* '^': win player via 0x7558a0 (solo) or 0x7558b0 (team) */
 #define WL_MARK_REMOVE 0x5f    /* '_': remove an object the game's delete (0x6a) skips (master type < 70) */
+#define WL_MARK_ATTR 0x62      /* 'b': change a unit type's attribute for one player (12 bytes, see wl_cmd_attr) */
+#define WL_MARK_CONSOLE 0x61   /* 'a': console command for mods: name[32] @+4, i32 arg @+0x24 (40 bytes) */
+#define WL_MARK_VANISH 0x60    /* '`': remove any object at once: no dying, no rubble, no sound (see wl_remove_object_now) */
+/* AC_MARK 0x63 'c' (acheck.h): multiplayer anti-cheat reports, run by anticheat.c wl_ac_exec */
+#define WL_AMOUNT_MAX 1e7f     /* largest resource amount / stat value a script may send (no NaN/inf) */
+#define WL_COORD_MAX 1024.0f   /* map coordinates: the largest map is 480 tiles; NaN/inf never reach the game */
 
 typedef void *(__cdecl *Calloc_t)(size_t n, size_t size);
 typedef int (__thiscall *Send_t)(void *cmd, BYTE *pkt, int size, int player);
@@ -84,13 +93,39 @@ static void *player_obj(void *w, int id, int *n_out) {
 }
 static int is_computer(void *p) { return p && RD32(p, 0x8) == 3; }
 
-// 1: this machine sends commands for player `pid`, 0: another machine does.
 static int g_local_ctx;   // set while UI click handlers run: only this machine runs them
 static int g_dev_ctx;     // set while DevPanel / console runs a command
 extern int wl_is_multiplayer(void);
 extern int wl_cheats_enabled(void);
 void wl_cmd_set_local_ctx(int on) { g_local_ctx = on; }
 void wl_cmd_set_dev_ctx(int on) { g_dev_ctx = on; }
+int wl_cmd_local_ctx(void) { return g_local_ctx; }
+
+// Strict mods (anticheat.c): a UI handler (click, building command, map click) runs on ONE machine
+// only, at that player's will. Its unit orders and removals stay allowed (Age of Miracles' Plague
+// deletes enemy villagers from a button), and so do changes for the clicking player, its allies
+// (Last Stand's Scout Network sets a resource of every ally) and Gaia. Refused (-1, logged) in a
+// strict match: resources, techs, age, unit stats and new units of an ENEMY player, a defeat of
+// anyone but the local player (that one is a resign), and any Win. Commands from the lockstep paths
+// (events, timers, console commands) are not affected.
+typedef int (__thiscall *IsEnemy_t)(void *player, int id);   // 0x74f320, as gameapi.c ga_is_enemy
+static int local_refused(int pid, const char *what) {
+    if (!g_local_ctx || !wl_ac_strict()) return 0;
+    void *w = world();
+    int me = w ? (int)RD32(w, 0x174) : -1;
+    void *mp = player_obj(w, me, NULL);
+    int refuse;
+    if (strcmp(what, "Win") == 0) refuse = 1;
+    else if (strcmp(what, "a defeat") == 0) refuse = pid != me;
+    else refuse = pid != me && pid != 0 && mp && ((IsEnemy_t)0x74f320)(mp, pid) != 0;
+    if (!refuse) return 0;
+    static int logged;
+    if (logged++ < 20)
+        wl_log("strict mods: a UI handler asked for %s of player %d (local player %d): refused, "
+               "only the lockstep events may do that in multiplayer", what, pid, me);
+    return 1;
+}
+// 1: this machine sends commands for player `pid`, 0: another machine does.
 static int i_send_for(void *w, int pid) {
     int n, me = (int)RD32(w, 0x174);
     if (g_local_ctx) return player_obj(w, pid, NULL) != NULL;
@@ -117,15 +152,66 @@ static BYTE *begin(int pid, int size, void **w_out, int *rc) {
     *w_out = w;
     return pkt;
 }
-// At most 100 Lua commands a second (real time) go to the game. More are queued and sent by
-// wl_gamecmd_frame on the next frames, so a script can ask for 1000 units at once; the queue
-// belongs to one world and is dropped when the game ends (the packets are not freed then: the
-// game's free for its calloc 0x8ea479 is not verified, and this only happens with a full queue).
+// ---- The command queue: batching and pacing (2026-11-28) ------------------------------------------
+//
+// Every Lua command waits in one FIFO queue (cmdq.c, pure logic, tested by tools/test_fastq.c) and
+// is sent from the game screen's frame (wl_gamecmd_frame; luagame.c also calls it right after the
+// game_start event). While they wait, commands that can share a packet are merged:
+//  * attack / move orders for many units: ONE packet of the game's own order command with up to 60
+//    unit ids, instead of one packet per unit;
+//  * unit creates in a row for one player: ONE marked packet with up to 25 units.
+// A 1000-unit round is about 40 create packets and a few dozen orders instead of 2000 packets.
+//
+// Verified in the disassembly of AoK HD.exe 5.8 (2026-11-28; re/FINDINGS.md "Batched Lua commands"):
+//  * Order packets (type 0 attack -> executor 0x80c650, type 3 move -> 0x80bdd0): count byte at +8
+//    (0x80c65f lea esi,[eax+8]), ids from +0x14 (0x80c65c push 0x14), read by the unit list reader
+//    0x80dad0 (__thiscall(proc, player, &count, packet, 0x14), ret 0x10 at 0x80df71).
+//  * Maximum 60 ids: 0x7d61e0 (called by both executors with the id list) clamps the count with
+//    min(count, 60) (0x7d625e mov [ebp-0x128],0x3c; call 0x451610 = min) and works on a 60-entry
+//    stack array; 0x80dad0 copies the ids into a 60-id (0xf0 byte) slot per human player
+//    (0x80dbfc imul eax,eax,0xf0; base +0x12c) without a check. For player byte 0 (Gaia and computer
+//    players, as the game's own builder writes it) it reads the ids straight from the packet
+//    (0x80db3d test eax,eax; je 0x80dc94, "Units defined inside command").
+//  * 0x7d61e0 gives up when the FIRST id is not a living object (0x7d6225 push [esi]; call 0x733bf0;
+//    test eax,eax; je 0x7d6c93): with one packet per unit that loses one order, with 60 ids it would
+//    lose 60. So a batch carries WL_ORDER_MARK in header byte 2 (padding the executors never read;
+//    overflow.c uses the same byte for its clones) and exec_batch below first drops the ids that
+//    are gone. That runs in the executor, on every machine, on the same game state: the packet all
+//    machines pass to the game is the same.
+//  * 0x7d61e0 clusters the units of an order into formations unless the owner's formation switch
+//    [player+0x1a90] is 0 (0x7d6446 mov eax,[ebp-0x130] (= owner of the first unit, 0x7d623a);
+//    0x7d644c cmp dword [eax+0x1a90],0; jne 0x7d6490). Lua batches are run with the switch at 0 and
+//    it is restored afterwards (the same thing overflow.c does for its clones, confirmed in game
+//    there): every unit gets its own order, like the one-unit packets before.
+//  * Create: the game's executor 0x8161d0 (ret 4) reads type i16 +2, player u8 +4, x +8, y +0xc and
+//    calls player vtable +0x98 (type, x, y, z, 1) with z = 9.0 when the master's byte +0x70 is 1
+//    (0x8161f5 cmp byte [eax+0x70],1; 0x816203 mov [edx+0x10],0x41100000), else the packet's z
+//    (ours: 0). exec_batch does exactly that per record, in the order of the Lua calls.
+//  * The game frees packets with 0x8ea484 (0x80efd9 call 0x8ea484; it is `jmp 0x8f5610` = CRT free:
+//    HeapFree([0xde3028], 0, p)), the partner of the calloc 0x8ea479 the packets come from. The
+//    queue uses the same pair, so a merged or dropped packet is given back properly.
+//  * After an explicit id list for a HUMAN player the executors' "last commanded units" of that
+//    player are our list (0x80dbe8..0x80dc21). The game's order builder sends "same units as last
+//    time" (count 0xff) when its own sender cache [cmd+0x28] (count) / +0x2c / +0x30.. matches
+//    (0x80ebfc movzx eax,word [esi+0x28]; test ax,ax; jle 0x80ec4d), which would then mean OUR list.
+//    So after such a packet the sender cache count is zeroed and the player's next own order
+//    carries its ids again (the fix overflow.c uses, confirmed in game there).
+//
+// Why this stays in sync in multiplayer: nothing here changes the game directly. A command is
+// sent by exactly one machine (i_send_for) as a packet; the game gives it a turn and EVERY machine
+// runs the same bytes through the same executor code on the same game state (all players run this
+// Wololoader version: the lobby checks it). Merging and pacing only decide which bytes that one
+// machine sends and when, like a player clicking earlier or later: local timing (GetTickCount)
+// never reaches the game state except through the packets.
+//
+// Pacing: at most CMD_RATE packets a second (real time), now packets of up to 60 units. More wait
+// in the queue (WL_CMDQ_CAP packets; beyond that commands are refused and logged).
 #define CMD_RATE 100
-#define CMD_QUEUE 4096
-static struct { BYTE *pkt; int size; int sender; } g_q[CMD_QUEUE];
-static int g_qhead, g_qlen, g_qdropped;
+static WlCmdQ g_cq;
+static int g_qdropped;
 static void *g_qworld;
+static void *q_alloc(size_t size) { return ((Calloc_t)0x8ea479)(1, size); }
+static void q_release(void *p) { ((void (__cdecl *)(void *))0x8ea484)(p); }
 
 // sender < 0: the local player (most commands). The move builder 0x8097d0 passes the units' owner
 // instead (0x8098c6 mov 0x1adc(%eax)), so wl_cmd_move sends as the owner (Gaia = 0).
@@ -142,6 +228,7 @@ static int rate_ok(void) {
 // turn later; the network turns have not started yet). So in multiplayer packets wait in the queue
 // until the game clock [world+0x178] (ms, gameapi.c ga_time) has passed MP_HOLD_MS, and then
 // leave at most one every MP_GAP_MS for the next 10 s, so a start-up burst is spread over the turns.
+// With batching the burst is small (a start with 300 creates is 12 packets, out in 0.4 s).
 #define MP_HOLD_MS 3000
 #define MP_GAP_MS 30
 static DWORD g_mp_last_send;
@@ -154,42 +241,49 @@ static int mp_wait(void *w) {
 }
 static int send_cmd_as(void *w, BYTE *pkt, int size, int sender);
 static int send_cmd(void *w, BYTE *pkt, int size) { return send_cmd_as(w, pkt, size, -1); }
+// Puts a finished packet in the queue (it may be merged into a waiting one). 1 = accepted,
+// -1 = the queue is full. Nothing is sent here: the frame does it (wl_gamecmd_frame), so the
+// commands of one Lua callback can share packets.
 static int send_cmd_as(void *w, BYTE *pkt, int size, int sender) {
-    if (g_qworld != w) { g_qhead = g_qlen = 0; g_qworld = w; }
-    if (g_qlen == 0 && rate_ok() && !mp_wait(w)) {
-        g_sent_this_second++;
-        g_mp_last_send = GetTickCount();
-        send_now_as(w, pkt, size, sender);
-        return 1;
-    }
-    if (g_qlen == CMD_QUEUE) {
-        if (g_qdropped++ == 0) wl_log("gamecmd: %d commands waiting, more are dropped", CMD_QUEUE);
-        return -1;
-    }
-    int k = (g_qhead + g_qlen++) % CMD_QUEUE;
-    g_q[k].pkt = pkt;
-    g_q[k].size = size;
-    g_q[k].sender = sender;
-    return 1;
+    if (!g_cq.alloc) { g_cq.alloc = q_alloc; g_cq.release = q_release; }
+    if (g_qworld != w) { wl_cmdq_clear(&g_cq); g_qworld = w; }
+    int r = wl_cmdq_push(&g_cq, pkt, size, sender);
+    if (r < 0 && g_qdropped++ == 0) wl_log("gamecmd: %d packets waiting, more commands are dropped", WL_CMDQ_CAP);
+    return r;
 }
-// From the game screen's frame (luagame.c): sends queued commands within the rate.
+// From the game screen's frame (luagame.c): sends waiting commands within the rate.
 void wl_gamecmd_frame(void) {
-    if (!g_qlen) return;
+    if (!g_cq.len) return;
     void *w = world();
-    if (!w || w != g_qworld || !RDP(w, 0xc0)) { g_qhead = g_qlen = 0; g_qworld = NULL; return; }
-    while (g_qlen && rate_ok() && !mp_wait(w)) {
+    if (!w || w != g_qworld || !RDP(w, 0xc0)) { wl_cmdq_clear(&g_cq); g_qworld = NULL; return; }
+    WlQItem *it;
+    int packets = 0, pushed = g_cq.pushed;
+    while ((it = wl_cmdq_front(&g_cq)) != NULL && rate_ok() && !mp_wait(w)) {
+        wl_cmdq_finish(it);
+        // an explicit unit list for a human player: see "sender cache" above
+        int reset_cache = (it->pkt[0] == 0 || it->pkt[0] == 3) && it->pkt[1] != 0;
         g_sent_this_second++;
         g_mp_last_send = GetTickCount();
-        send_now_as(w, g_q[g_qhead].pkt, g_q[g_qhead].size, g_q[g_qhead].sender);
-        g_qhead = (g_qhead + 1) % CMD_QUEUE;
-        g_qlen--;
+        send_now_as(w, it->pkt, it->size, it->sender);
+        if (reset_cache) *(short *)((BYTE *)RDP(w, 0xc0) + 0x28) = 0;
+        wl_cmdq_pop(&g_cq);
+        packets++;
     }
-    if (!g_qlen) g_qdropped = 0;
+    if (!g_cq.len) {
+        g_qdropped = 0;
+        if (pushed >= 20) {            // a big burst is worth one log line
+            static int logged;
+            if (logged++ < 40) wl_log("gamecmd: %d commands queued, %d of them merged into shared packets", pushed, g_cq.merged);
+        }
+        g_cq.pushed = g_cq.merged = 0;
+    }
+    (void)packets;
 }
 
 int wl_cmd_add_resource(int pid, int res, float amount) {
     void *w; int rc;
-    if (res < 0 || res > WL_CUSTOM_RES_MAX) return -1;
+    if (res < 0 || res > WL_CUSTOM_RES_MAX || !ac_float_ok(amount, WL_AMOUNT_MAX)) return -1;
+    if (local_refused(pid, "a resource change")) return -1;
     if (res <= 3) {
         BYTE *pkt = begin(pid, 8, &w, &rc);
         if (!pkt) return rc;
@@ -214,6 +308,7 @@ int wl_cmd_set_resource(int pid, int res, float amount) {
     void *w0 = world();
     void *p = player_obj(w0, pid, NULL);
     if (!p || res < 0 || res > WL_CUSTOM_RES_MAX || res >= (int)RD32(p, 0x38)) return -1;
+    if (!ac_float_ok(amount, WL_AMOUNT_MAX) || local_refused(pid, "a resource change")) return -1;
     void *w; int rc;
     BYTE *pkt = begin(pid, 12, &w, &rc);
     if (!pkt) return rc;
@@ -225,7 +320,7 @@ int wl_cmd_set_resource(int pid, int res, float amount) {
 
 int wl_cmd_research(int pid, int tech) {
     void *w; int rc;
-    if (tech < 0 || tech > 0x7fff) return -1;
+    if (tech < 0 || tech > 0x7fff || local_refused(pid, "a technology")) return -1;
     BYTE *pkt = begin(pid, 8, &w, &rc);
     if (!pkt) return rc;
     pkt[0] = 0x05; pkt[1] = (BYTE)pid; pkt[2] = 0; pkt[3] = WL_MARK_TECH;
@@ -243,7 +338,7 @@ int wl_cmd_research(int pid, int tech) {
 // (0x84d33b cmp 0x4(%edi),%bx); research needs status 1 (executor 0x815c81 cmpw $0x1).
 int wl_cmd_set_age(int pid, int age) {
     void *w; int rc;
-    if (age < 0 || age > 3) return -1;
+    if (age < 0 || age > 3 || local_refused(pid, "an age change")) return -1;
     BYTE *pkt = begin(pid, 8, &w, &rc);
     if (!pkt) return rc;
     pkt[0] = 0x05; pkt[1] = (BYTE)pid; pkt[2] = (BYTE)age; pkt[3] = WL_MARK_AGE;
@@ -254,7 +349,7 @@ int wl_cmd_set_age(int pid, int age) {
 // Calls RGE_Player::loss_if_game_on (0x750580) in exec_wl.
 int wl_cmd_defeat(int pid) {
     void *w; int rc;
-    if (!g_win_defeat_ok || pid <= 0) return -1;
+    if (!g_win_defeat_ok || pid <= 0 || local_refused(pid, "a defeat")) return -1;
     BYTE *pkt = begin(pid, 8, &w, &rc);
     if (!pkt) return rc;
     pkt[0] = 0x05; pkt[1] = (BYTE)pid; pkt[2] = 0; pkt[3] = WL_MARK_DEFEAT;
@@ -265,7 +360,7 @@ int wl_cmd_defeat(int pid) {
 // team == 0: RGE_Player::win_game_now (0x7558a0); team != 0: TRIBE_Player::win_game_now_team (0x7558b0).
 int wl_cmd_win(int pid, int team) {
     void *w; int rc;
-    if (!g_win_defeat_ok || pid <= 0) return -1;
+    if (!g_win_defeat_ok || pid <= 0 || local_refused(pid, "Win")) return -1;
     BYTE *pkt = begin(pid, 8, &w, &rc);
     if (!pkt) return rc;
     pkt[0] = 0x05; pkt[1] = (BYTE)pid; pkt[2] = (BYTE)(team ? 1 : 0); pkt[3] = WL_MARK_WIN;
@@ -300,6 +395,7 @@ int wl_cmd_spawn(int pid, int type, float x, float y) {
     if (!p || type < 0 || type >= (int)RD32(p, 0x10)) return -1;
     void **masters = (void **)RDP(p, 0x14);
     if (!masters || !masters[type]) return -1;          // no such unit in this civ's data
+    if (local_refused(pid, "new units")) return -1;
     void *w; int rc;
     BYTE *pkt = begin(pid, 20, &w, &rc);
     if (!pkt) return rc;
@@ -332,6 +428,75 @@ int wl_cmd_delete(int unit_id) {
     *(int *)(pkt + 4) = unit_id;
     *(int *)(pkt + 8) = pid;
     return send_cmd(w, pkt, 12);
+}
+
+// Remove an object at once, the way the game removes objects itself when no death is wanted:
+// vtable slot 29 (+0x74). Verified in AoK HD.exe 5.8 (2026-11-28, re/FINDINGS.md "Removing objects"):
+// RGE_Static_Object 0x8b2c90 (__thiscall(obj), plain ret) logs "Object flagged for deletion",
+// releases map/LOS state, sets hp [obj+0x34] = 0 and calls set_object_state (vtable +0x68,
+// 0x8b7570) with 7: the object leaves the world on the next update WITHOUT the dying sprite,
+// rubble, corpse or sound (states 3..6 are the dying/dead path; the kill slot +0x78 = 0x8b2e10 /
+// 0x8c56a0 only sets hp = 0 and so the object dies normally). Overrides: RGE_Action/Combat
+// 0x4b03a0 (stops the action list 0x4ad280, then 0x8b2c90); TRIBE_Building 0x8bc370 (finishes
+// building bookkeeping, then 0x4b03a0). The game uses this slot itself, e.g. the random map
+// generator removing placed objects (0x839690). It does nothing for an object already in state >= 7.
+// Must run on every machine at the same point of the game (a command executor, or game start
+// before the first update: see wl_gamemode_clear_enemy_start).
+void wl_remove_object_now(void *obj) {
+    if (!obj || *(unsigned char *)((char *)obj + 0x4c) >= 7) return;
+    ((void (__thiscall *)(void *))(*(void ***)obj)[0x74 / 4])(obj);
+}
+
+// Lua Unit:Remove(): a marked 0x05 packet {u8 5, u8 owner, u8 0, u8 '`', i32 unit id}, 8 bytes,
+// sent by the machine that sends for the owner; every machine removes the object in the same turn.
+// Console command for mods (Game.ConsoleCommand): sent by the local player; who may send is
+// checked by the caller (script.c: single player, or the multiplayer host with cheats on).
+int wl_cmd_console(const char *name, int arg) {
+    void *w0 = world();
+    if (!w0 || !name || !name[0]) return -1;
+    int me = (int)RD32(w0, 0x174);   // local player id: [world+0x174], as i_send_for
+    if (me <= 0 || me > 8) return -1;
+    void *w; int rc;
+    BYTE *pkt = begin(me, 40, &w, &rc);
+    if (!pkt) return rc;
+    pkt[0] = 0x05; pkt[1] = (BYTE)me; pkt[2] = 0; pkt[3] = WL_MARK_CONSOLE;
+    strncpy((char *)pkt + 4, name, 32);
+    *(int *)(pkt + 0x24) = arg;
+    return send_cmd(w, pkt, 40);
+}
+
+// p:ModifyAttribute(type, attr, value, op): {u8 5, u8 player, u8 op (0 set, 1 add, 2 multiply),
+// u8 'b', i16 unit type, u16 attribute, f32 value}, 12 bytes; every machine applies it in the same
+// turn (exec_wl), like a technology. A mode can change its units' stats for one match only.
+int wl_cmd_attr(int pid, int type, int attr, float value, int op) {
+    void *w0 = world();
+    void *p = player_obj(w0, pid, NULL);
+    if (!p || type < 0 || type >= (int)RD32(p, 0x10) || op < 0 || op > 2 || attr < 0 || attr > 0xffff) return -1;
+    void **masters = (void **)RDP(p, 0x14);
+    if (!masters || !masters[type] || !ac_float_ok(value, WL_AMOUNT_MAX)) return -1;
+    if (local_refused(pid, "a unit stat change")) return -1;
+    void *w; int rc;
+    BYTE *pkt = begin(pid, 12, &w, &rc);
+    if (!pkt) return rc;
+    pkt[0] = 0x05; pkt[1] = (BYTE)pid; pkt[2] = (BYTE)op; pkt[3] = WL_MARK_ATTR;
+    *(short *)(pkt + 4) = (short)type;
+    *(unsigned short *)(pkt + 6) = (unsigned short)attr;
+    memcpy(pkt + 8, &value, 4);
+    return send_cmd(w, pkt, 12);
+}
+
+int wl_cmd_remove(int unit_id) {
+    void *w0 = world();
+    void *u = w0 ? ((GetObj_t)0x733bf0)(w0, unit_id) : NULL;
+    void *owner = u ? RDP(u, 0x10) : NULL;
+    if (!owner) return -1;
+    int pid = (int)RD32(owner, 0x1adc);
+    void *w; int rc;
+    BYTE *pkt = begin(pid, 8, &w, &rc);
+    if (!pkt) return rc;
+    pkt[0] = 0x05; pkt[1] = (BYTE)pid; pkt[2] = 0; pkt[3] = WL_MARK_VANISH;
+    *(int *)(pkt + 4) = unit_id;
+    return send_cmd(w, pkt, 8);
 }
 
 // Move: the game's own command 3 (builder 0x8097d0, executor 0x80bdd0 via 0x809fe0 case 3):
@@ -374,6 +539,7 @@ int wl_cmd_spawn_neutral(int pid, int type, float x, float y) {
     if (!p || type < 0 || type >= (int)RD32(p, 0x10)) return -1;
     void **masters = (void **)RDP(p, 0x14);
     if (!masters || !masters[type]) return -1;
+    if (local_refused(pid, "new units")) return -1;
     void *w; int rc;
     BYTE *pkt = begin(pid, 16, &w, &rc);
     if (!pkt) return rc;
@@ -389,6 +555,7 @@ static void exec_spawn_neutral(void *p, int type, float x, float y) {
     if (type < 0 || type >= (int)RD32(p, 0x10)) return;
     void **masters = (void **)RDP(p, 0x14);
     if (!masters || !masters[type]) return;
+    wl_spawn_spot(masters[type], x, y, &x, &y);              // a free tile it can stand on (gameapi.c)
     ((CreateUnit_t)(*(void ***)p)[0x98 / 4])(p, type, x, y, 0.0f, 1);
     // The new unit is the newest of that type at that spot: player unit list [player+0x18],
     // array [list+4], count [list+8] (gameapi.c ga_units).
@@ -431,14 +598,82 @@ int wl_cmd_attack(int unit_id, int target_id) {
     return send_cmd_as(w, pkt, 0x18, pid);
 }
 
+// ---- Checks of incoming Wololoader packets (2026-11-30, Strict mods) -----------------------------
+// exec_wl runs on EVERY machine for every marked packet, whoever sent it. A packet made by hand
+// (or by a changed Wololoader) must not crash the game or bend the rules, so before it runs:
+//  * values: finite floats within WL_AMOUNT_MAX, vanilla resources 0..3, age 0..3, tech ids >= 0,
+//    attribute op 0..2, console names printable, win/defeat only for players 1..8;
+//  * console commands (Game.ConsoleCommand) only when the match has cheats on (or in the rehearsal,
+//    which is single player): the sending side already allows them only to the host with cheats on
+//    (script.c api_raw_con_send), and the cheats setting is the same on every machine, so every
+//    machine drops the same packets;
+//  * at most AC_PKT_PER_SEC marked packets per player byte and game second: a flood is dropped.
+//    A machine sends at most CMD_RATE (100) packets per real second, which at the slowest game
+//    speed is 200 per game second.
+// Every decision reads only the packet and the game state, so all machines decide alike.
+// Who sent a packet is checked in sender_gate (below), from the sender the network layer recorded.
+// See MODDING.md "Strict mods" for what that leaves open.
+#define AC_PKT_PER_SEC 400
+static int g_rate_sec = -1, g_rate_n[16];
+static int packet_valid(const BYTE *pkt, void *p) {
+    const char *why = NULL;
+    float f;
+    void *w = world();
+    int sec = w ? (int)(RD32(w, 0x178) / 1000) : 0;
+    if (sec != g_rate_sec) { g_rate_sec = sec; memset(g_rate_n, 0, sizeof g_rate_n); }
+    if (++g_rate_n[pkt[1] & 15] > AC_PKT_PER_SEC) why = "too many packets this second";
+    else switch (pkt[3]) {
+    case WL_MARK:
+        memcpy(&f, pkt + 4, 4);
+        if (pkt[2] > 3 || !ac_float_ok(f, WL_AMOUNT_MAX)) why = "bad resource amount";
+        break;
+    case WL_MARK_RES16: case WL_MARK_SETRES16:
+        memcpy(&f, pkt + 8, 4);
+        if (*(short *)(pkt + 4) < 0 || !ac_float_ok(f, WL_AMOUNT_MAX)) why = "bad resource amount";
+        break;
+    case WL_MARK_TECH:
+        if (*(short *)(pkt + 4) < 0) why = "bad tech id";
+        break;
+    case WL_MARK_AGE:
+        if (pkt[2] > 3) why = "bad age";
+        break;
+    case WL_MARK_ATTR:
+        memcpy(&f, pkt + 8, 4);
+        if (pkt[2] > 2 || !ac_float_ok(f, WL_AMOUNT_MAX)) why = "bad attribute value";
+        break;
+    case WL_MARK_SPAWN_NC: {
+        float y;
+        memcpy(&f, pkt + 8, 4); memcpy(&y, pkt + 12, 4);
+        if (!ac_float_ok(f, WL_COORD_MAX) || !ac_float_ok(y, WL_COORD_MAX)) why = "bad position";
+        break;
+    }
+    case WL_MARK_WIN: case WL_MARK_DEFEAT:
+        if (pkt[1] < 1 || pkt[1] > 8) why = "bad player";
+        break;
+    case WL_MARK_CONSOLE:
+        if (!ac_console_name_ok(pkt + 4)) why = "bad console command name";
+        else if (wl_is_multiplayer() && !wl_mp_rehearsal() && !wl_cheats_enabled())
+            why = "console command in a multiplayer match without cheats";
+        break;
+    }
+    (void)p;
+    if (!why) return 1;
+    static int logged;
+    if (logged++ < 30) wl_log("gamecmd: packet mark 0x%02x for player %d dropped: %s", pkt[3], pkt[1], why);
+    return 0;
+}
+
 // Runs on EVERY machine when the turn executes the packet.
 static int exec_wl(BYTE *pkt) {
+    if (pkt[0] == 0x05 && pkt[3] == AC_MARK) { wl_ac_exec(pkt); return 1; }
     if (pkt[0] != 0x05 || (pkt[3] != WL_MARK && pkt[3] != WL_MARK_TECH && pkt[3] != WL_MARK_AGE &&
                            pkt[3] != WL_MARK_SPAWN_NC && pkt[3] != WL_MARK_RES16 && pkt[3] != WL_MARK_SETRES16 &&
-                           pkt[3] != WL_MARK_DEFEAT && pkt[3] != WL_MARK_WIN && pkt[3] != WL_MARK_REMOVE))
+                           pkt[3] != WL_MARK_DEFEAT && pkt[3] != WL_MARK_WIN && pkt[3] != WL_MARK_REMOVE &&
+                           pkt[3] != WL_MARK_VANISH && pkt[3] != WL_MARK_CONSOLE && pkt[3] != WL_MARK_ATTR))
         return 0;
     void *p = player_obj(world(), pkt[1], NULL);
     if (!p) return 1;
+    if (!packet_valid(pkt, p)) return 1;              // a forged or broken packet: dropped (logged)
     if (pkt[3] == WL_MARK) {
         float amount;
         memcpy(&amount, pkt + 4, 4);
@@ -481,6 +716,33 @@ static int exec_wl(BYTE *pkt) {
         void *m = o ? RDP(o, 0xc) : NULL;
         if (own && m && (int)RD32(own, 0x1adc) == pkt[1] && *(BYTE *)((char *)m + 4) < 70)
             ((void (__thiscall *)(void *))(*(void ***)o)[0x78 / 4])(o);
+    } else if (pkt[3] == WL_MARK_CONSOLE) {
+        // A mod's console command (Game.ConsoleCommand): run its handlers on every machine in
+        // this turn, so a command that changes the mode's state keeps everyone in sync.
+        char name[33];
+        memcpy(name, pkt + 4, 32);
+        name[32] = 0;
+        wl_script_console_command(name, *(int *)(pkt + 0x24), pkt[1]);
+    } else if (pkt[3] == WL_MARK_VANISH) {
+        // Unit:Remove(): only the owner's object (same check as the game's delete executor 0x8140d0)
+        void *o = ((GetObj_t)0x733bf0)(world(), *(int *)(pkt + 4));
+        void *own = o ? RDP(o, 0x10) : NULL;
+        if (own && (int)RD32(own, 0x1adc) == pkt[1]) wl_remove_object_now(o);
+    } else if (pkt[3] == WL_MARK_ATTR) {
+        // A unit type's attribute for this player, the way a technology's effect changes it: the
+        // player's master of that type ([[player+0x14]+type*4]) gets vtable slot 2 / 3 / 4
+        // (+8 set, +0xc add, +0x10 multiply), __thiscall(master, float value, uint attr), ret 8.
+        // RGE_Master_Combat_Object vtable 0x9e7b50: 0x890850 / 0x8909b0 / 0x890bb0 (attr 12 = max
+        // range at +0x154, 1 = line of sight via the base 0x88de10 ... -> +0x2c); RTTI-checked,
+        // re/FINDINGS.md "Unit attributes". Units read their master, so existing units change too.
+        int type = *(short *)(pkt + 4), op = pkt[2];
+        void **masters = (void **)RDP(p, 0x14);
+        if (op <= 2 && type >= 0 && type < (int)RD32(p, 0x10) && masters && masters[type]) {
+            float val;
+            memcpy(&val, pkt + 8, 4);
+            typedef void (__thiscall *Attr_t)(void *master, float value, unsigned attr);
+            ((Attr_t)(*(void ***)masters[type])[2 + op])(masters[type], val, (unsigned)*(unsigned short *)(pkt + 6));
+        }
     } else if (pkt[3] == WL_MARK_AGE) {
         exec_set_age(p, pkt[2]);
     } else if (pkt[3] == WL_MARK_DEFEAT) {
@@ -502,8 +764,159 @@ static int exec_wl(BYTE *pkt) {
     return 1;
 }
 
+// ---- Batched Lua commands, executor side (runs on EVERY machine; layouts in cmdq.h, evidence at
+// the command queue above) ----
+static void run_game_exec(void *proc, BYTE *pkt) {
+    if (wl_overflow_exec((void *)o_exec, proc, pkt)) return;
+    o_exec(proc, pkt);
+}
+// An id the order can still use: a living object with an owner (what 0x7d61e0 asks of the first id).
+static int order_alive(int id, void *w) {
+    void *u = ((GetObj_t)0x733bf0)(w, id);
+    return u && RDP(u, 0x10);
+}
+static int exec_batch(void *proc, BYTE *pkt) {
+    if ((pkt[0] == 0x00 || pkt[0] == 0x03) && pkt[2] == WL_ORDER_MARK) {
+        void *w = world();
+        if (!w) return 1;
+        int n = wl_order_compact(pkt, order_alive, w);     // ids of units that are gone: dropped
+        if (n < 0) return 0;                               // not our layout: the game's business
+        if (n == 0) return 1;                              // nobody left to order
+        void *u = ((GetObj_t)0x733bf0)(w, *(int *)(pkt + WL_ORDER_HDR));
+        BYTE *owner = (BYTE *)RDP(u, 0x10);
+        int saved = *(int *)(owner + 0x1a90);              // formation switch: every unit on its own
+        *(int *)(owner + 0x1a90) = 0;
+        run_game_exec(proc, pkt);
+        *(int *)(owner + 0x1a90) = saved;
+        return 1;
+    }
+    if (pkt[0] == 0x05 && pkt[3] == WL_SPAWN_MARK) {
+        void *p = player_obj(world(), pkt[1], NULL);
+        int n = wl_spawn_count(pkt);
+        if (!p) return 1;
+        // No creation sound per unit: a new object plays its master's sound [master+0x44] through
+        // RGE_Sound::play 0x604790 from 0x8b876e (object init 0x8b8580) when the owner is the local
+        // player, so 30 units made at once were 30 sounds on top of each other. RGE_Sound::play
+        // returns at once while the counter [0xaf2740] is above 0 (0x6047be `cmp [0xaf2740],0;
+        // ja 0x6049e4`); the game raises and lowers it itself around its own bulk work (inc/dec
+        // pairs at 0x67c574/0x67c7ce, 0x72f39f/0x72f79d, 0x732bfa/0x733814, 0x88bae3/0x88bb32).
+        // Sound only: nothing of the game state depends on it (re/FINDINGS.md "Creation sound").
+        // The mod plays one cue of its own if it wants one.
+        (*(volatile int *)0xaf2740)++;
+        for (int i = 0; i < n; i++) {
+            int type; float x, y;
+            wl_spawn_get(pkt, i, &type, &x, &y);
+            if (!ac_float_ok(x, WL_COORD_MAX) || !ac_float_ok(y, WL_COORD_MAX)) continue;   // forged record
+            if (pkt[2] & 1) { exec_spawn_neutral(p, type, x, y); continue; }
+            if (type < 0 || type >= (int)RD32(p, 0x10)) continue;
+            void **masters = (void **)RDP(p, 0x14);
+            if (!masters || !masters[type]) continue;
+            // as the game's create executor 0x8161d0: z = 9.0 for masters with byte +0x70 == 1
+            float z = *(BYTE *)((char *)masters[type] + 0x70) == 1 ? 9.0f : 0.0f;
+            wl_spawn_spot(masters[type], x, y, &x, &y);      // a free tile it can stand on (gameapi.c)
+            ((CreateUnit_t)(*(void ***)p)[0x98 / 4])(p, type, x, y, z, 1);
+        }
+        (*(volatile int *)0xaf2740)--;
+        return 1;
+    }
+    return 0;
+}
+
+// ---- Who sent it (2026-11-30, re/FINDINGS.md "Anti-cheat: sender of a command") ----------------------
+// The command executor gets only the packet bytes. The loop that feeds it (0x80d9d0) asks the
+// CommHandler for the next command (0x583760, __thiscall(comm), plain ret, returns the data
+// pointer) and calls the executor with it at once. The comm handler's queue (comm + 0xf0) keeps for
+// every command the player slot of the PEER it came from (entry + 0x10, 1-based, set from the
+// connection by the PLAYERCOMMAND handler 0x5849a0, not from the packet; our own commands carry our
+// slot, 0x57e300) next to the data pointer (+0xc) and its length (+0x14). So the hook below lets the
+// original pick the command, then looks for the consumed entry that owns that data pointer and
+// remembers {data, sender, size}; exec_hook compares its packet pointer with it. A packet that did
+// not come out of this queue (recorded games, clones of overflow.c) has no entry: sender unknown,
+// nothing is judged.
+// Deterministic: every machine sees the command arrive from the same peer, so every machine reads the
+// same sender, claims the same game state (host, diplomacy: lockstep state) and refuses the same
+// packets (acheck.c ac_sender_verdict is pure). A peer that sends different bytes to different
+// machines desyncs the match with or without this check.
+_Static_assert(WL_MARK == AC_M_RES && WL_MARK_TECH == AC_M_TECH && WL_MARK_AGE == AC_M_AGE &&
+               WL_MARK_SPAWN_NC == AC_M_SPAWN_NC && WL_MARK_RES16 == AC_M_RES16 && WL_MARK_SETRES16 == AC_M_SETRES16 &&
+               WL_MARK_DEFEAT == AC_M_DEFEAT && WL_MARK_WIN == AC_M_WIN && WL_MARK_REMOVE == AC_M_REMOVE &&
+               WL_MARK_VANISH == AC_M_VANISH && WL_MARK_CONSOLE == AC_M_CONSOLE && WL_MARK_ATTR == AC_M_ATTR &&
+               WL_SPAWN_MARK == AC_M_SPAWN, "acheck.h marks must match gamecmd.c / cmdq.h");
+typedef void *(__thiscall *NextCmd_t)(void *comm);
+static NextCmd_t o_next;
+static const BYTE *g_cur_data;
+static int g_cur_sender = -1, g_cur_size;
+static int g_gate_ok_logged;
+
+static void *__fastcall next_hook(void *comm, void *edx) {
+    (void)edx;
+    void *d = o_next(comm);
+    g_cur_data = d; g_cur_sender = -1; g_cur_size = 0;
+    if (!d || !comm) return d;
+    char *q = (char *)comm + 0xf0;                       // CommandQueue (0x5ab180 / 0x5ab5d0 / 0x5ab240)
+    int last = (int)RD32(q, 4);                          // highest entry index (0x5ab5d6: loops 0..[q+4])
+    char *ents = (char *)RDP(q, 0x10c);                  // entries of 0x24 bytes
+    if (!ents || last < 0 || last > 100000 || IsBadReadPtr(ents, ((size_t)last + 1) * 0x24)) return d;
+    for (int i = 0; i <= last; i++) {
+        char *e = ents + (size_t)i * 0x24;
+        // consumed by 0x5ab240 (+0x1c = 1), same data pointer, not freed (0x5ab080 zeroes +0xc/+0x14)
+        if (RDP(e, 0xc) == d && RD32(e, 0x14) != 0 && RD32(e, 0x1c) == 1) {
+            g_cur_sender = (int)RD32(e, 0x10);
+            g_cur_size = (int)RD32(e, 0x14);
+            break;
+        }
+    }
+    return d;
+}
+
+// Script host: the lowest player that is not a computer (the same rule as i_send_for).
+static int script_host(void *w) {
+    int n;
+    player_obj(w, 0, &n);
+    for (int i = 1; i < n; i++) {
+        void *q = player_obj(w, i, NULL);
+        if (q && !is_computer(q)) return i;
+    }
+    return -1;
+}
+extern int wl_cheats_enabled(void);
+// 1 = run the packet, 0 = refuse it (logged, and one chat warning per offender: anticheat.c).
+static int sender_gate(const BYTE *pkt) {
+    if (pkt != g_cur_data) return 1;
+    int sender = g_cur_sender, size = g_cur_size;
+    AcCmdInfo ci = ac_cmd_info(pkt, size);
+    if (ci.cls == AC_CL_NONE) return 1;
+    const char *why = NULL;
+    void *w = world();
+    if (size && size < ci.min_size) why = "packet shorter than its command";
+    else if (w && wl_is_multiplayer() && sender >= 1 && sender < AC_MAX_PLAYERS) {
+        if (ci.cls == AC_CL_REPORT && pkt[2] == AC_K_CONTENT) wl_ac_ident_note(sender, ci.claimed);
+        int enforce = wl_ac_ident_ok();
+        if ((ci.cls == AC_CL_CHANGE || ci.cls == AC_CL_OWNER) && !wl_ac_strict()) enforce = 0;   // cheats on / setting off: warnings only
+        if (enforce) {
+            AcSenderQ q;
+            memset(&q, 0, sizeof q);
+            q.cls = ci.cls; q.sender = sender; q.claimed = ci.claimed;
+            q.host = script_host(w);
+            q.round_host = wl_ac_round_host();
+            void *cp = player_obj(w, ci.claimed, NULL), *sp = player_obj(w, sender, NULL);
+            q.claimed_exists = cp != NULL;
+            q.claimed_human = ci.claimed > 0 && cp && !is_computer(cp);
+            q.claimed_enemy = (ci.claimed > 0 && ci.claimed != sender && sp && cp) ? ((IsEnemy_t)0x74f320)(sp, ci.claimed) != 0 : 0;
+            if (!sp && (ci.cls == AC_CL_CHANGE || ci.cls == AC_CL_OWNER)) why = "the sender is not a player of this match";
+            else why = ac_sender_verdict(&q);
+            if (!why && wl_ac_selftest_on() && g_gate_ok_logged++ < 12)
+                wl_log("sender gate: mark 0x%02x for player %d from player %d (script host %d): allowed", pkt[0] == 5 ? pkt[3] : pkt[0], ci.claimed, sender, q.host);
+        }
+    }
+    if (!why) return 1;
+    wl_ac_reject(sender, ci.claimed, pkt[0] == 5 ? pkt[3] : pkt[0], why);
+    return 0;
+}
+
 static void __fastcall exec_hook(void *proc, void *edx, BYTE *pkt) {
     (void)edx;
+    if (pkt && !sender_gate(pkt)) return;   // forged sender or too short: dropped on every machine alike
     // A game mode's enemy computer (Last Stand's Horde) must not resign: the resign command is
     // type 0x0b ("RGE_COMMAND_RESIGN", registered at 0x805785 push 0xb; dispatcher 0x809fe0
     // case 0xb -> 0x80a052), player id at +1 (describe function 0x808720 reads +1 pId, +2 commId,
@@ -514,6 +927,18 @@ static void __fastcall exec_hook(void *proc, void *edx, BYTE *pkt) {
         if (logged++ < 3) wl_log("gamecmd: enemy player %d tried to resign, ignored", pkt[1]);
         return;
     }
+    if (pkt && pkt[0] == 0x04) {
+        // The game's create command (Lua p:CreateUnit alone in its moment, gamecmd.c wl_cmd_spawn;
+        // the cheat units too): layout type int16 +2, player +4, x/y/z floats +8/+0xc/+0x10, run by
+        // 0x8161d0 (re/FINDINGS.md "Batched Lua commands"). The unit goes to a free tile it can
+        // stand on (wl_spawn_spot), decided here on every machine in the same turn.
+        void *pl = player_obj(world(), pkt[4], NULL);
+        int type = *(short *)(pkt + 2);
+        void **masters = pl ? (void **)RDP(pl, 0x14) : NULL;
+        if (masters && type >= 0 && type < (int)RD32(pl, 0x10) && masters[type])
+            wl_spawn_spot(masters[type], *(float *)(pkt + 8), *(float *)(pkt + 0xc), (float *)(pkt + 8), (float *)(pkt + 0xc));
+    }
+    if (pkt && exec_batch(proc, pkt)) return;   // Lua batches (orders for many units, creates)
     if (pkt && exec_wl(pkt)) return;
     if (wl_overflow_exec((void *)o_exec, proc, pkt)) return;
     o_exec(proc, pkt);
@@ -533,6 +958,20 @@ void wl_install_gamecmd(void) {
                        memcmp((const void *)0x7558b0, b_wint, sizeof b_wint) == 0);
     if (!g_win_defeat_ok) wl_log("gamecmd: unexpected bytes at 0x750580/0x7558a0/0x7558b0, Win/Defeat off");
     o_exec = (Exec_t)wl_hook(0x813460, exec_hook, 8);
+    // Next-command getter 0x583760 (sender of a command, see sender_gate). Prologue push ebp; mov ebp,esp;
+    // push -1; push 0x92c7d0 (SEH); the first 5 bytes are whole instructions without relative operands.
+    static const BYTE b_next[] = { 0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68, 0xd0, 0xc7, 0x92, 0x00 };
+    // OPT-IN until it has run in a real two-machine match (only the single-player/rehearsal path is
+    // tested): the hook is installed only when <game>\\wololoader\\sender_gate.txt exists. Without
+    // it g_cur_data stays NULL, sender_gate lets everything through and the build behaves as before.
+    char gate_flag[MAX_PATH];
+    snprintf(gate_flag, sizeof gate_flag, "%s\\sender_gate.txt", g_wl.root);
+    int gate_on = GetFileAttributesA(gate_flag) != INVALID_FILE_ATTRIBUTES;
+    if (!gate_on) wl_log("gamecmd: sender gate off (create wololoader\\sender_gate.txt to try it)");
+    else if (memcmp((const void *)0x583760, b_next, sizeof b_next) == 0)
+        o_next = (NextCmd_t)wl_hook(0x583760, next_hook, 5);
+    else wl_log("gamecmd: unexpected bytes at 0x583760, sender of commands unknown (sender checks off)");
+    wl_log("gamecmd: next-command hook (command sender) %s", o_next ? "installed" : "off");
     wl_log("gamecmd: command executor hook %s (win/defeat %s)",
            o_exec ? "installed" : "FAILED", g_win_defeat_ok ? "ok" : "off");
 }
@@ -540,3 +979,37 @@ void wl_install_gamecmd(void) {
 int g_wl_in_defeat_flag;
 int wl_gamecmd_in_defeat(void) { return g_wl_in_defeat_flag; }
 
+
+// ---- for anticheat.c ----
+// Queue a finished marked packet (AC_MARK reports) as the local player; it leaves with the other
+// Lua commands (pacing, the 3 s multiplayer hold). 1 = queued.
+int wl_cmd_send_raw(const unsigned char *data, int size) {
+    void *w = world();
+    if (!w || !RDP(w, 0xc0) || size <= 0 || size > 260) return -1;
+    int me = (int)RD32(w, 0x174);
+    if (!player_obj(w, me, NULL)) return -1;
+    BYTE *pkt = ((Calloc_t)0x8ea479)(1, (size_t)size);
+    if (!pkt) return -1;
+    memcpy(pkt, data, (size_t)size);
+    pkt[1] = (BYTE)me;
+    return send_cmd(w, pkt, size);
+}
+// Rehearsal self test only (anticheat.c): queue a packet WITHOUT setting the player byte to the local
+// player, to see the sender gate refuse a forged claim. 1 = queued.
+int wl_cmd_send_forged(const unsigned char *data, int size) {
+    void *w = world();
+    if (!w || !RDP(w, 0xc0) || size <= 0 || size > 260) return -1;
+    BYTE *pkt = ((Calloc_t)0x8ea479)(1, (size_t)size);
+    if (!pkt) return -1;
+    memcpy(pkt, data, (size_t)size);
+    return send_cmd(w, pkt, size);
+}
+// Executor context only (every machine, the same turn): defeat a player the way WL_MARK_DEFEAT does
+// (RGE_Player::loss_if_game_on 0x750580, verified bytes in wl_install_gamecmd).
+void wl_exec_defeat_now(int pid) {
+    void *p = player_obj(world(), pid, NULL);
+    if (!p || !g_win_defeat_ok || pid <= 0) return;
+    g_wl_in_defeat_flag = 1;
+    ((VoidPlayer_t)0x750580)(p);
+    g_wl_in_defeat_flag = 0;
+}

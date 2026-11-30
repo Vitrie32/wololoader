@@ -507,10 +507,28 @@ int sc_catalog_load(const WlZlib *z, const char *game_dir, ScCatalog *out, char 
     if (pos + (size_t)g_cnt * 4 > orig_len) goto truncated;
     const uint8_t *g_ptrs = orig + pos;
     pos += (size_t)g_cnt * 4;
+    // Sprite Studio: keep the fields of each record (offsets in catalog.h ScGraphic); slot index = id.
+    out->graphics = calloc(g_cnt ? g_cnt : 1, sizeof(ScGraphic));
+    if (!out->graphics) goto oom;
+    out->graphic_count = g_cnt;
+    for (size_t g = 0; g < g_cnt; g++) out->graphics[g].id = -1;
     for (size_t g = 0; g < g_cnt; g++) {
         int32_t p = (int32_t)(g_ptrs[g * 4] | (g_ptrs[g * 4 + 1] << 8) | (g_ptrs[g * 4 + 2] << 16) | (g_ptrs[g * 4 + 3] << 24));
         if (p) {
             if (pos + 78 > orig_len) goto truncated;
+            ScGraphic *gr = &out->graphics[g];
+            const uint8_t *r = orig + pos;
+            gr->id = (int)g;
+            sc_copy_clean_string(gr->name, sizeof gr->name, (const char *)r, 21);
+            gr->slp = (int32_t)(r[34] | (r[35] << 8) | (r[36] << 16) | ((uint32_t)r[37] << 24));
+            gr->layer = r[40];
+            gr->frames = r[57] | (r[58] << 8);
+            gr->angles = r[59] | (r[60] << 8);
+            memcpy(&gr->frame_rate, r + 65, 4);
+            memcpy(&gr->replay_delay, r + 69, 4);
+            gr->mirror = (int8_t)r[76];
+            if (!(gr->frame_rate >= 0.0f && gr->frame_rate < 1000.0f)) gr->frame_rate = 0.0f;       // also NaN: JSON
+            if (!(gr->replay_delay >= 0.0f && gr->replay_delay < 1000.0f)) gr->replay_delay = 0.0f;
             uint16_t delta_cnt = (uint16_t)(orig[pos + 52] | (orig[pos + 53] << 8));
             uint8_t atk_snd_used = orig[pos + 56];
             uint16_t angle_cnt = (uint16_t)(orig[pos + 59] | (orig[pos + 60] << 8));
@@ -544,6 +562,34 @@ int sc_catalog_load(const WlZlib *z, const char *game_dir, ScCatalog *out, char 
         return -1;
     }
     size_t tb_stride = 436 + 2 * (size_t)(slots_found - 42);
+    // Terrain slots, for the scenario editor (ids = what scenario tiles store). Offsets inside a slot are
+    // those of tools/datfile.py Terrain (verified there by a full dat round trip): enabled +0, name[13] +2,
+    // name2[13] +15 (texture stem), colors[3] +48, terrain_to_draw +192 (before the per-slot borders array,
+    // so it does not move with the slot count).
+    out->terrains = calloc((size_t)slots_found, sizeof(ScTerrain));
+    if (out->terrains) {
+        out->terrain_count = (size_t)slots_found;
+        for (int t = 0; t < slots_found; t++) {
+            const unsigned char *ts = orig + tb_base + (size_t)t * tb_stride;
+            ScTerrain *st = &out->terrains[t];
+            st->id = t;
+            st->enabled = ts[0];
+            memcpy(st->name, ts + 2, 13); st->name[13] = 0;
+            memcpy(st->texture, ts + 15, 13); st->texture[13] = 0;
+            for (int k = 0; st->name[k]; k++) if ((unsigned char)st->name[k] < 0x20 || (unsigned char)st->name[k] > 0x7e) st->name[k] = '?';
+            for (int k = 0; st->texture[k]; k++) if ((unsigned char)st->texture[k] < 0x20 || (unsigned char)st->texture[k] > 0x7e) { st->texture[0] = 0; break; }
+            if (strcmp(st->texture, "None") == 0) st->texture[0] = 0;
+            memcpy(st->colors, ts + 48, 3);
+            st->draw_as = (int16_t)(ts[192] | (ts[193] << 8));
+            // terrain_dimensions i16[2] at 194, borders i16[slots] at 198, then terrain_unit_id i16[30],
+            // terrain_unit_density i16[30], terrain_unit_priority i8[30], number_of_terrain_units_used i16
+            // (checked with datfile.py: Forest 10 -> unit 411 density 1000, Baobab Forest 49 -> 1052 / 250).
+            size_t tu = 198 + 2 * (size_t)slots_found;
+            int16_t used = (int16_t)(ts[tu + 150] | (ts[tu + 151] << 8));
+            st->tree = used > 0 ? (int16_t)(ts[tu] | (ts[tu + 1] << 8)) : -1;
+            st->tree_density = used > 0 ? (int16_t)(ts[tu + 60] | (ts[tu + 61] << 8)) : 0;
+        }
+    }
     pos = tb_base + (size_t)slots_found * tb_stride + 16 * 1440 + 716;
     if (pos > orig_len) goto truncated;
 
@@ -710,6 +756,14 @@ int sc_catalog_load(const WlZlib *z, const char *game_dir, ScCatalog *out, char 
             uint16_t lang_name_id = (uint16_t)(udata[5] | (udata[6] << 8));
             // Common unit header: icon_id i16 at offset 47 (datfile.py Unit, after air_mode at 46)
             su->icon = (int16_t)(udata[47] | (udata[48] << 8));
+            // Same header (datfile.py Unit): standing_graphic i16 at 11, size_radius f32[2] at 27,
+            // hide_in_editor i8 at 49. Used by the scenario editor (footprints, unit list).
+            su->graphic = (int16_t)(udata[11] | (udata[12] << 8));
+            memcpy(&su->size_x, udata + 27, 4);
+            memcpy(&su->size_y, udata + 31, 4);
+            su->hide_in_editor = udata[49];
+            if (!(su->size_x >= 0.0f && su->size_x < 64.0f)) su->size_x = 0.0f;   // also NaN: the JSON must stay valid
+            if (!(su->size_y >= 0.0f && su->size_y < 64.0f)) su->size_y = 0.0f;
 
             su->name[0] = '\0';
             if (lang_name_id != 0) {
@@ -882,4 +936,62 @@ void sc_catalog_free(ScCatalog *c) {
     free(c->techs);
     c->techs = NULL;
     c->tech_count = 0;
+    free(c->terrains);
+    c->terrains = NULL;
+    c->terrain_count = 0;
+    free(c->graphics);
+    c->graphics = NULL;
+    c->graphic_count = 0;
+}
+
+// --------------------------------------------------------------------------
+// Sprite Studio: unit animations and graphics
+// --------------------------------------------------------------------------
+
+const char *const SC_ANIM_NAME[SC_ANIM_COUNT] = {
+    "standing", "standing2", "dying", "decay", "walking", "running", "attack"
+};
+
+// Unit record offsets (tools/datfile.py Unit and subclasses; lengths as in sc_calc_unit_len):
+// standing_graphic i16[2] @11, dying_graphic i16[2] @15; the base part ends at
+// E = 150 + 5 * damage_graphic_count + 6 + name_length + 4. walking_graphic i16[2] @E+4 (type >= 30,
+// after speed); attack_graphic @A+42 (type >= 50) where A is the end of the armour list that starts at
+// E+61+2 (attack_count u16, 4 bytes each, then armour_count u16, 4 bytes each).
+int sc_catalog_unit_anims(const ScCatalog *c, int civ_id, int unit_id, int out[SC_ANIM_COUNT]) {
+    for (int i = 0; i < SC_ANIM_COUNT; i++) out[i] = -1;
+    if (!c || !c->priv) return -1;
+    const ScCatalogPriv *priv = (const ScCatalogPriv *)c->priv;
+    if (civ_id < 0 || (size_t)civ_id >= priv->civ_count) return -1;
+    const ScPrivCiv *pc = &priv->civs[civ_id];
+    if (unit_id < 0 || (size_t)unit_id >= pc->unit_count || pc->unit_offsets[unit_id] == 0) return -1;
+    const uint8_t *u = pc->data + pc->unit_offsets[unit_id];
+    size_t len = pc->size - pc->unit_offsets[unit_id];
+#define SC_I16(off) ((off) + 2 <= len ? (int)(int16_t)(u[off] | (u[(off) + 1] << 8)) : -1)
+    int t = u[0];
+    out[SC_ANIM_STANDING] = SC_I16(11);
+    out[SC_ANIM_STANDING2] = SC_I16(13);
+    out[SC_ANIM_DYING] = SC_I16(15);
+    out[SC_ANIM_DECAY] = SC_I16(17);
+    int16_t nl = (int16_t)(u[1] | (u[2] << 8));
+    size_t e = 150 + (size_t)u[149] * 5 + 6 + (size_t)(nl > 0 ? nl : 0) + 4;
+    if (t >= 30) {
+        out[SC_ANIM_WALKING] = SC_I16(e + 4);
+        out[SC_ANIM_RUNNING] = SC_I16(e + 6);
+    }
+    if (t >= 50) {
+        size_t a = e + 61 + 2;
+        if (a + 2 > len) return 0;
+        a += 2 + (size_t)(u[a] | (u[a + 1] << 8)) * 4;
+        if (a + 2 > len) return 0;
+        a += 2 + (size_t)(u[a] | (u[a + 1] << 8)) * 4;
+        out[SC_ANIM_ATTACK] = SC_I16(a + 42);
+    }
+#undef SC_I16
+    return 0;
+}
+
+const ScGraphic *sc_catalog_graphic(const ScCatalog *c, int graphic_id) {
+    if (!c || !c->graphics || graphic_id < 0 || (size_t)graphic_id >= c->graphic_count) return NULL;
+    const ScGraphic *g = &c->graphics[graphic_id];
+    return g->id < 0 ? NULL : g;
 }

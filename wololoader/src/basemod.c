@@ -42,6 +42,7 @@ static const struct { const char *id, *name; int def; } k_base_settings[] = {
     { "formations_tab",   "Formations tab (restart)",         1 },
     { "monk_autoconvert", "Monks convert nearby enemies",     0 },
     { "dev_panel",        "Dev Panel and Lua console",        1 },
+    { "strict_mods",      "Strict mods in multiplayer (anti-cheat)", 1 },
 };
 
 // Adds "settings" to an older mod.json (text inserted before the last '}'),

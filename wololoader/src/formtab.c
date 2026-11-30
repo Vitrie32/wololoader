@@ -131,16 +131,17 @@ static void __fastcall hook_update_command_buttons(void *self, void *edx) {
     // 1. Let the original game function build Page 1 (through buildpage.c: shared commands of allies)
     wl_bp_panel_refresh((void *)g_orig_update_command_buttons, self);
 
-    // 2. Only modify when active page is Page 1
+    // 2. Only modify when active page is Page 1 (other pages, e.g. the formations page 5: the
+    //    mods' formations go next to the game's ones, buildpage.c wl_formations_place)
     int page = *(int *)((char *)self + 0x1288);
-    if (page != 1) return;
+    if (page != 1) { wl_formations_place(self); return; }
 
     void **buttons = (void **)((char *)self + 0xb14);
     if (!buttons) return;
 
     // 3. Check if slot 10 has a formation button (IDs 0x53..0x57)
     void *btn10 = buttons[10];
-    if (!is_formation_button(btn10)) return;
+    if (!is_formation_button(btn10)) { wl_formations_place(self); return; }
 
     // 4. Replace slot 10 with Formations tab button:
     //    Button ID 0x0a ('Select Formation'), icon frame 0x2c, help string 4910

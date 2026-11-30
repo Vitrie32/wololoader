@@ -34,34 +34,55 @@
 #define RDP(p, o) (*(void **)((char *)(p) + (o)))
 #define RD32(p, o) (*(DWORD *)((char *)(p) + (o)))
 
-// One custom resource box = one vanilla box: TRIBE_Panel_Inven (frame 6 of game_b*.slp, 392x25)
-// holds 5 boxes at a 77 px pitch (numbers right-aligned at x = 75 + 77*k, 0x712e80 / 0x713150).
-// Measured on game_b1.slp frame 6: box k spans x = 77*k - 3 .. +77, grey bevel frame, black
-// interior y = 4..19, resource picture at the left, number at the right.
-#define SLOT_W       77
-#define BOX_SRC_K    3      // stone box: copied as the frame for our boxes
+// One custom resource box = one vanilla box. TRIBE_Panel_Inven draws frame 6 of game_b<civ>.slp
+// (392x25, hotspot (-2,-1) read from the SLP frame header, so frame x 0 lands on screen
+// inv_x + 2). Measured on the decoded frame and on in-game screenshots (2026-11-29, 1366x768):
+// - box k (0..4) is a black interior after a 9 px bevel separator; the separators are at frame
+//   x = 77k-3 .. 77k+5 (k = 1..4; screen 76, 153, 230, 307 when inv_x = 0), pitch 77;
+// - the interiors are 68 px (77 - 9), except the population box: frame 314..386 (73 px);
+// - the right end cap is frame 387..391 (5 px), then the decorative top bar starts;
+// - rows: bevel inv_y+0..3, black interior inv_y+4..20, bevel inv_y+21..25.
+// Our boxes continue the vanilla bar: [separator + 68 px interior] per resource, drawn over the
+// vanilla end cap, which is moved after the last box. Every piece is copied from places the game
+// never writes text into (separator 4 between stone and population, the end cap, one interior
+// column for the bevel rows), so no number fragments are copied along (the 0.7.4 boxes copied the
+// stone box with a 2 px offset and dragged slices of the neighbouring digits and pictures along).
+#define INV_ART_DX   2      // -hotspot_x of game_b*.slp frame 6
+#define SLOT_W       77     // pitch of the vanilla boxes
+#define SEP_W        9      // bevel between two boxes
+#define SEP_SRC_FX   305    // frame x of the separator before the population box (77*4 - 3)
+#define END_FX       387    // frame x of the right end cap (first pixel after the pop interior)
+#define END_W        5
+#define BAND_SRC_FX  300    // a stone interior column: its bevel rows 0..3 and 21..25 are clean
+#define BAR_H        26
 #define BOX_IN_TOP   4
-#define BOX_IN_BOT   20
-#define BTN_W        54
+#define BOX_IN_BOT   21     // exclusive
+#define ICON_SZ      17
+#define BTN_IN_W     34     // interior of the "+N" box (same art as a resource box, narrower)
 #define PANEL_W      286
 #define PANEL_HDR_H  28
 #define PANEL_ROW_H  24
 #define PANEL_MAX_ROWS 12
 
-typedef BOOL (WINAPI *AlphaBlend_t)(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION);
 
+// Icon cache. The PNG is kept as premultiplied BGRA; each drawn size gets its own box-filtered
+// copy (sharper than StretchBlt/AlphaBlend nearest sampling at 17 px from 32 px art).
+// Drawing blends by hand (blend_icon): the game's surface treats byte 3 = 0xff as transparent
+// (uikit.c blend_image, 2026-11-28), and AlphaBlend leaves 0xff on opaque pixels, so before
+// 0.7.5 the top bar icons showed only their semi-transparent edges (Clash of Empires flag as a
+// red outline, the tent as a few dots).
+#define ICON_SIZES 3
 typedef struct {
     char path[MAX_PATH];
-    HBITMAP bmp;
+    BYTE *px;               // premultiplied BGRA, w*h*4
     int w, h;
     int failed;
+    struct { int sz; DWORD *px; } scaled[ICON_SIZES];
 } ResIcon;
 
 static ResIcon *g_icons;
 static int g_nicons, g_icon_cap;
 
-static HDC g_strip_dc;
-static HBITMAP g_strip_bmp;
 static RECT g_strip_rect;
 static void *g_strip_screen;
 
@@ -98,17 +119,6 @@ static RECT g_panel_rect;
 static RECT g_close_rect;
 static int g_total_rows;
 static int g_vis_rows;
-
-static AlphaBlend_t get_ab(void) {
-    static AlphaBlend_t fn;
-    static int tried;
-    if (!tried) {
-        tried = 1;
-        HMODULE m = LoadLibraryA("msimg32.dll");
-        fn = m ? (AlphaBlend_t)(void *)GetProcAddress(m, "AlphaBlend") : NULL;
-    }
-    return fn;
-}
 
 static HFONT fallback_font(int size, int bold) {
     static struct { int size, bold; HFONT f; } cache[8];
@@ -155,7 +165,7 @@ static ResIcon *load_res_icon(const char *path) {
     IWICBitmapDecoder *decoder = NULL;
     IWICBitmapFrameDecode *frame = NULL;
     IWICFormatConverter *conv = NULL;
-    HBITMAP bmp = NULL;
+    BYTE *px = NULL;
     UINT w = 0, h = 0;
 
     HRESULT hr = CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER,
@@ -181,10 +191,10 @@ static ResIcon *load_res_icon(const char *path) {
     if (FAILED(hr)) goto done;
 
     UINT stride = w * 4, bytes = stride * h;
-    BYTE *px = (BYTE *)malloc(bytes);
+    px = (BYTE *)malloc(bytes);
     if (!px) goto done;
     hr = IWICFormatConverter_CopyPixels(conv, NULL, stride, bytes, px);
-    if (FAILED(hr)) { free(px); goto done; }
+    if (FAILED(hr)) { free(px); px = NULL; goto done; }
 
     for (UINT i = 0; i < bytes; i += 4) {
         BYTE a = px[i + 3];
@@ -195,18 +205,9 @@ static ResIcon *load_res_icon(const char *path) {
         }
     }
 
-    BITMAPINFO bi;
-    memset(&bi, 0, sizeof bi);
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = (LONG)w;
-    bi.bmiHeader.biHeight = -(LONG)h;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    HDC sdc = GetDC(NULL);
-    bmp = CreateDIBitmap(sdc, &bi.bmiHeader, CBM_INIT, px, &bi, DIB_RGB_COLORS);
-    ReleaseDC(NULL, sdc);
-    free(px);
+    ic->px = px;
+    ic->w = (int)w;
+    ic->h = (int)h;
 
 done:
     if (conv) IWICFormatConverter_Release(conv);
@@ -215,32 +216,115 @@ done:
     if (factory) IWICImagingFactory_Release(factory);
     if (need_uninit) CoUninitialize();
 
-    if (!bmp) return NULL;
-    ic->bmp = bmp;
-    ic->w = (int)w;
-    ic->h = (int)h;
+    if (!ic->px) return NULL;
     ic->failed = 0;
     return ic;
 }
 
-static void draw_icon(HDC dc, const char *path, int x, int y, int sz) {
-    ResIcon *ic = load_res_icon(path);
-    if (ic && ic->bmp) {
-        HDC mem = CreateCompatibleDC(dc);
-        if (mem) {
-            HGDIOBJ old = SelectObject(mem, ic->bmp);
-            AlphaBlend_t ab = get_ab();
-            if (ab) {
-                BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-                ab(dc, x, y, sz, sz, mem, 0, 0, ic->w, ic->h, bf);
-            } else {
-                StretchBlt(dc, x, y, sz, sz, mem, 0, 0, ic->w, ic->h, SRCCOPY);
+// sz x sz premultiplied BGRA copy of the icon, area-averaged from the original pixels.
+static const DWORD *icon_at_size(ResIcon *ic, int sz) {
+    if (sz <= 0 || sz > 256) return NULL;
+    int slot = -1;
+    for (int i = 0; i < ICON_SIZES; i++) {
+        if (ic->scaled[i].px && ic->scaled[i].sz == sz) return ic->scaled[i].px;
+        if (slot < 0 && !ic->scaled[i].px) slot = i;
+    }
+    if (slot < 0) {                       // all used: replace the first
+        free(ic->scaled[0].px);
+        ic->scaled[0].px = NULL;
+        slot = 0;
+    }
+    BYTE *dst = (BYTE *)malloc((size_t)sz * sz * 4);
+    if (!dst) return NULL;
+    // Box filter: target pixel t covers source [t*w/sz, (t+1)*w/sz); everything is counted in
+    // 1/sz source pixels so the partial overlaps stay exact integers.
+    for (int ty = 0; ty < sz; ty++) {
+        int sy0 = ty * ic->h, sy1 = (ty + 1) * ic->h;
+        for (int tx = 0; tx < sz; tx++) {
+            int sx0 = tx * ic->w, sx1 = (tx + 1) * ic->w;
+            unsigned acc[4] = { 0, 0, 0, 0 };
+            unsigned wsum = 0;
+            for (int y = sy0 / sz; y < ic->h && y * sz < sy1; y++) {
+                int oy = (sy1 < (y + 1) * sz ? sy1 : (y + 1) * sz) - (sy0 > y * sz ? sy0 : y * sz);
+                if (oy <= 0) continue;
+                for (int x = sx0 / sz; x < ic->w && x * sz < sx1; x++) {
+                    int ox = (sx1 < (x + 1) * sz ? sx1 : (x + 1) * sz) - (sx0 > x * sz ? sx0 : x * sz);
+                    if (ox <= 0) continue;
+                    unsigned wgt = (unsigned)(ox * oy);
+                    const BYTE *sp = ic->px + ((size_t)y * ic->w + x) * 4;
+                    for (int c = 0; c < 4; c++) acc[c] += sp[c] * wgt;
+                    wsum += wgt;
+                }
             }
-            SelectObject(mem, old);
-            DeleteDC(mem);
-            return;
+            BYTE *dp = dst + ((size_t)ty * sz + tx) * 4;
+            for (int c = 0; c < 4; c++) dp[c] = (BYTE)(wsum ? (acc[c] + wsum / 2) / wsum : 0);
         }
     }
+    ic->scaled[slot].sz = sz;
+    ic->scaled[slot].px = (DWORD *)dst;
+    return ic->scaled[slot].px;
+}
+
+// Blend a premultiplied sz x sz icon onto the game DC: read the pixels under it into a 32-bit
+// DIB, add the icon, write back with byte 3 = 0 (opaque on this surface, like GDI output).
+static int blend_icon(HDC dc, const DWORD *src, int x, int y, int sz) {
+    static HDC mdc;
+    static HBITMAP mbmp;
+    static DWORD *mpx;
+    static int msz;
+    if (sz > msz || !mdc) {
+        if (mdc)  { DeleteDC(mdc); mdc = NULL; }
+        if (mbmp) { DeleteObject(mbmp); mbmp = NULL; }
+        msz = 0;
+        BITMAPINFO bi;
+        memset(&bi, 0, sizeof bi);
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = sz;
+        bi.bmiHeader.biHeight = -sz;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void *bits = NULL;
+        mdc = CreateCompatibleDC(dc);
+        mbmp = mdc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+        if (!mbmp || !bits) {
+            if (mdc) { DeleteDC(mdc); mdc = NULL; }
+            if (mbmp) { DeleteObject(mbmp); mbmp = NULL; }
+            return 0;
+        }
+        SelectObject(mdc, mbmp);
+        mpx = (DWORD *)bits;
+        msz = sz;
+    }
+    GdiFlush();
+    BitBlt(mdc, 0, 0, sz, sz, dc, x, y, SRCCOPY);
+    GdiFlush();
+    for (int yy = 0; yy < sz; yy++) {
+        const DWORD *sr = src + (size_t)yy * sz;
+        DWORD *dr = mpx + (size_t)yy * msz;
+        for (int xx = 0; xx < sz; xx++) {
+            DWORD sp = sr[xx];
+            unsigned a = sp >> 24;
+            DWORD dp = dr[xx] & 0xffffff;
+            if (a) {
+                unsigned ia = 255 - a, out = 0;
+                for (int sh8 = 0; sh8 < 24; sh8 += 8) {
+                    unsigned v = ((sp >> sh8) & 255) + (((dp >> sh8) & 255) * ia + 127) / 255;
+                    out |= (v > 255 ? 255 : v) << sh8;
+                }
+                dp = out;
+            }
+            dr[xx] = dp;   // byte 3 = 0
+        }
+    }
+    BitBlt(dc, x, y, sz, sz, mdc, 0, 0, SRCCOPY);
+    return 1;
+}
+
+static void draw_icon(HDC dc, const char *path, int x, int y, int sz) {
+    ResIcon *ic = load_res_icon(path);
+    const DWORD *px = ic ? icon_at_size(ic, sz) : NULL;
+    if (px && blend_icon(dc, px, x, y, sz)) return;
     // Fallback icon when PNG is missing: small golden diamond emblem
     POINT pts[4] = {
         { x + sz / 2, y + 1 },
@@ -270,29 +354,113 @@ static void draw_shadow_text(HDC dc, const char *txt, const RECT *r, UINT fmt, C
     DrawTextA(dc, txt, -1, &fg_r, fmt);
 }
 
-static void capture_or_restore_strip(HDC dc, void *screen, const RECT *r) {
-    int w = r->right - r->left;
-    int h = r->bottom - r->top;
-    if (w <= 0 || h <= 0 || w > 4096 || h > 64) return;
+// The top bar boxes are composed off screen and only re-composed when something shown changes
+// (values, which resources, hover/open state of the "+N" box, geometry, font). Every other frame
+// is one BitBlt of the finished image. Before (0.7.5 first version) every paint rebuilt each box
+// on the game DC (BitBlt/StretchBlt from the live bar, FillRect, a read-back + hand blend per
+// icon, 2 DrawText per number): about 17% of the main thread on a Giant map in the hidden game.
+//
+// g_art: what we copy from, read from the screen once per screen/geometry (the only read-backs):
+//   columns [0, cap_w)            clean bar from x0 on (vanilla end cap + decorative bar)
+//   columns [cap_w, cap_w+SEP_W)  the separator before the population box
+//   column  cap_w+SEP_W           one stone-interior column (its bevel rows are clean)
+// A later, wider request is only re-captured when nothing of ours is on screen (a fresh copy
+// would otherwise contain our own boxes and the end cap would be lost).
+typedef struct {
+    HDC dc;
+    HBITMAP bmp;
+    DWORD *px;
+    int w, h;
+} Dib;
 
-    if (g_strip_screen != screen || !g_strip_dc || !g_strip_bmp || !EqualRect(&g_strip_rect, r)) {
-        if (g_strip_dc)  { DeleteDC(g_strip_dc); g_strip_dc = NULL; }
-        if (g_strip_bmp) { DeleteObject(g_strip_bmp); g_strip_bmp = NULL; }
-        g_strip_dc = CreateCompatibleDC(dc);
-        g_strip_bmp = g_strip_dc ? CreateCompatibleBitmap(dc, w, h) : NULL;
-        if (g_strip_bmp) {
-            SelectObject(g_strip_dc, g_strip_bmp);
-            GdiFlush();
-            BitBlt(g_strip_dc, 0, 0, w, h, dc, r->left, r->top, SRCCOPY);
-            g_strip_rect = *r;
-            g_strip_screen = screen;
-        } else {
-            if (g_strip_dc) { DeleteDC(g_strip_dc); g_strip_dc = NULL; }
-            g_strip_screen = NULL;
+static Dib g_art, g_bar;
+static int g_cap_w;              // columns of clean bar in g_art
+static int g_strip_drawn_w;      // columns of the bar image on screen after the last paint
+static int g_bar_valid;
+
+static void dib_free(Dib *d) {
+    if (d->dc) DeleteDC(d->dc);
+    if (d->bmp) DeleteObject(d->bmp);
+    memset(d, 0, sizeof *d);
+}
+
+static int dib_make(Dib *d, HDC ref, int w, int h) {
+    dib_free(d);
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void *bits = NULL;
+    d->dc = CreateCompatibleDC(ref);
+    d->bmp = d->dc ? CreateDIBSection(ref, &bi, DIB_RGB_COLORS, &bits, NULL, 0) : NULL;
+    if (!d->bmp || !bits) { dib_free(d); return 0; }
+    SelectObject(d->dc, d->bmp);
+    d->px = (DWORD *)bits;
+    d->w = w;
+    d->h = h;
+    return 1;
+}
+
+// Returns 1 when g_art holds the clean bar for r (x0..x1+END_W at inv_y), sep_x/band_x = screen x
+// of the separator and band column to copy.
+static int art_ready(HDC dc, void *screen, const RECT *r, int sep_x, int band_x) {
+    int w = r->right - r->left;
+    if (w <= 0 || w > 4096) return 0;
+    int same = g_strip_screen == screen && g_art.px && g_strip_rect.left == r->left &&
+               g_strip_rect.top == r->top;
+    if (same && (w <= g_cap_w || g_strip_drawn_w > 0)) return 1;
+    if (!dib_make(&g_art, dc, w + SEP_W + 1, BAR_H)) { g_strip_screen = NULL; return 0; }
+    GdiFlush();
+    BitBlt(g_art.dc, 0, 0, w, BAR_H, dc, r->left, r->top, SRCCOPY);
+    BitBlt(g_art.dc, w, 0, SEP_W, BAR_H, dc, sep_x, r->top, SRCCOPY);
+    BitBlt(g_art.dc, w + SEP_W, 0, 1, BAR_H, dc, band_x, r->top, SRCCOPY);
+    GdiFlush();
+    g_cap_w = w;
+    g_strip_rect = *r;
+    g_strip_screen = screen;
+    g_strip_drawn_w = 0;
+    g_bar_valid = 0;
+    return 1;
+}
+
+// Hand blend of a premultiplied icon into a DIB (see blend_icon for why not AlphaBlend).
+static void blend_into(Dib *d, const DWORD *src, int x, int y, int sz) {
+    for (int yy = 0; yy < sz; yy++) {
+        int dy = y + yy;
+        if (dy < 0 || dy >= d->h) continue;
+        const DWORD *sr = src + (size_t)yy * sz;
+        DWORD *dr = d->px + (size_t)dy * d->w;
+        for (int xx = 0; xx < sz; xx++) {
+            int dx = x + xx;
+            if (dx < 0 || dx >= d->w) continue;
+            DWORD sp = sr[xx];
+            unsigned a = sp >> 24;
+            if (!a) continue;
+            DWORD dp = dr[dx];
+            unsigned ia = 255 - a, out = 0;
+            for (int sh8 = 0; sh8 < 24; sh8 += 8) {
+                unsigned v = ((sp >> sh8) & 255) + (((dp >> sh8) & 255) * ia + 127) / 255;
+                out |= (v > 255 ? 255 : v) << sh8;
+            }
+            dr[dx] = out;
         }
-        return;
     }
-    BitBlt(dc, r->left, r->top, w, h, g_strip_dc, 0, 0, SRCCOPY);
+}
+
+// One box at bar x bx: separator, bevel rows from the band column, black interior.
+static void compose_box(int bx, int in_w) {
+    int cw = g_cap_w;
+    for (int y = 0; y < BAR_H; y++) {
+        DWORD *dr = g_bar.px + (size_t)y * g_bar.w;
+        const DWORD *ar = g_art.px + (size_t)y * g_art.w;
+        for (int k = 0; k < SEP_W && bx + k < g_bar.w; k++) dr[bx + k] = ar[cw + k];
+        DWORD fill = (y >= BOX_IN_TOP && y < BOX_IN_BOT) ? 0 : ar[cw + SEP_W];
+        for (int k = 0; k < in_w && bx + SEP_W + k < g_bar.w; k++) dr[bx + SEP_W + k] = fill;
+    }
 }
 
 static int local_res_value(int res_id, float *out) {
@@ -320,11 +488,14 @@ void wl_resbar_reset(void) {
     g_hover_btn = 0;
     g_hover_close = 0;
     g_strip_screen = NULL;
+    g_strip_drawn_w = 0;
+    g_bar_valid = 0;     // icons may have changed (hot reload)
     g_up_drawn = 0;
     g_up_screen = NULL;
     g_up_obj = NULL;
     for (int i = 0; i < g_nicons; i++) {
-        if (g_icons[i].bmp) DeleteObject(g_icons[i].bmp);
+        for (int k = 0; k < ICON_SIZES; k++) free(g_icons[i].scaled[k].px);
+        free(g_icons[i].px);
     }
     g_nicons = 0;
 }
@@ -521,7 +692,39 @@ static int res_visible_in_hud(const WlResourceDef *r, const char *cur_mode) {
     return 1;
 }
 
+static void resbar_paint_impl(void *screen, HDC dc, const RECT *scr);
+
+#ifdef WL_RESBAR_PERF
+// Test builds only (make CFLAGS+=-DWL_RESBAR_PERF): every 256 paints, the average time spent in
+// wl_resbar_paint and its share of the time between two paints (= one frame of the game screen).
 void wl_resbar_paint(void *screen, HDC dc, const RECT *scr) {
+    static LARGE_INTEGER freq, last;
+    static double sum_in, sum_frame;
+    static int n;
+    LARGE_INTEGER t0, t1;
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+    resbar_paint_impl(screen, dc, scr);
+    QueryPerformanceCounter(&t1);
+    if (last.QuadPart) {
+        sum_in += (double)(t1.QuadPart - t0.QuadPart) / (double)freq.QuadPart;
+        sum_frame += (double)(t0.QuadPart - last.QuadPart) / (double)freq.QuadPart;
+        if (++n == 256) {
+            wl_log("resbar PERF: %.3f ms per paint, frame %.1f ms, share %.2f%%",
+                   sum_in * 1000.0 / n, sum_frame * 1000.0 / n, sum_frame > 0 ? 100.0 * sum_in / sum_frame : 0.0);
+            sum_in = sum_frame = 0;
+            n = 0;
+        }
+    }
+    last = t0;
+}
+#else
+void wl_resbar_paint(void *screen, HDC dc, const RECT *scr) {
+    resbar_paint_impl(screen, dc, scr);
+}
+#endif
+
+static void resbar_paint_impl(void *screen, HDC dc, const RECT *scr) {
     if (!dc || !screen || !scr) return;
     int total = 0, gtotal = 0;
     const WlResourceDef *defs = wl_resources_list(&total);
@@ -565,126 +768,222 @@ void wl_resbar_paint(void *screen, HDC dc, const RECT *scr) {
     int inv_y = inven ? (int)RD32(inven, 0xbc) : 0;
     int inv_w = inven ? (int)RD32(inven, 0xc0) : 396;
     int age_x = age   ? (int)RD32(age, 0xb8)   : (scr->right - 260 + inv_w) / 2 - 82;
+    static int logged;
+    if (!logged) {
+        logged = 1;
+        wl_log("resbar: inven x=%d y=%d w=%d, age x=%d, screen %ldx%ld", inv_x, inv_y, inv_w,
+               age_x, scr->right, scr->bottom);
+    }
+    if (!inven) {
+        g_nslots = 0;
+        g_has_btn = 0;
+        if (gtotal > 0) paint_unit_panel(screen, dc, scr);
+        return;
+    }
 
-    int x0 = inv_x + inv_w + 4;
-    int x1 = age_x - 8;
-    if (x1 < x0) x1 = x0;
-    int avail_w = x1 - x0;
+    int fx = inv_x + INV_ART_DX;                 // screen x of frame x 0
+    int x0 = fx + END_FX;                        // our first separator replaces the end cap
+    int x1 = age_x - 8;                          // keep clear of the Age badge
+    if (x1 > scr->right - 8) x1 = scr->right - 8;
+    int avail_w = x1 - x0 - END_W;
+    if (avail_w < 0) avail_w = 0;
 
+    // The "+N" box appears when not every resource fits, or when some are panel-only (show=false).
     int need_btn = (vis_n * SLOT_W > avail_w) || (vis_n < panel_n);
-    int max_inline = need_btn ? ((avail_w > BTN_W) ? (avail_w - BTN_W) / SLOT_W : 0) : vis_n;
+    int btn_w = SEP_W + BTN_IN_W;
+    int max_inline = vis_n;
+    if (need_btn) max_inline = avail_w > btn_w ? (avail_w - btn_w) / SLOT_W : 0;
     if (max_inline > vis_n) max_inline = vis_n;
     if (max_inline > 64) max_inline = 64;
+    if (need_btn && max_inline * SLOT_W + btn_w > avail_w) need_btn = 0;   // no room at all
+    int used_w = max_inline * SLOT_W + (need_btn ? btn_w : 0);
 
-    // Restore clean vanilla top-bar art behind our slots so changing numbers never ghost
-    int used_w = max_inline * SLOT_W + (need_btn ? BTN_W + 4 : 0);
-    if (used_w > avail_w && avail_w > 0) used_w = avail_w;
-    if (need_btn && used_w < BTN_W + 4) used_w = BTN_W + 4;
-    RECT strip_r = { x0, inv_y, x0 + used_w, inv_y + 26 };
-    if (used_w > 0) capture_or_restore_strip(dc, screen, &strip_r);
+    RECT strip_r = { x0, inv_y, x1 + END_W, inv_y + BAR_H };
+    if (!art_ready(dc, screen, &strip_r, fx + SEP_SRC_FX, fx + BAND_SRC_FX)) {
+        g_nslots = 0;
+        g_has_btn = 0;
+        if (gtotal > 0) paint_unit_panel(screen, dc, scr);
+        return;
+    }
+    int cap_w = g_cap_w;
+    if (used_w + END_W > cap_w) {                // only when the Age badge moved left; clip
+        used_w = cap_w - END_W;
+        if (max_inline * SLOT_W + (need_btn ? btn_w : 0) > used_w) need_btn = 0;
+        while (max_inline > 0 && max_inline * SLOT_W > used_w) max_inline--;
+        used_w = max_inline * SLOT_W + (need_btn ? btn_w : 0);
+    }
 
     // Borrow TRIBE_Panel_Inven's exact live HFONT ([inven+0x15c]->font at +8, verified 0x712ee4)
     HFONT vanilla_font = NULL;
-    if (inven) {
-        void *fwrap = RDP(inven, 0x15c);
-        if (fwrap) vanilla_font = (HFONT)RDP(fwrap, 8);
-    }
+    void *fwrap = RDP(inven, 0x15c);
+    if (fwrap) vanilla_font = (HFONT)RDP(fwrap, 8);
     if (!vanilla_font) vanilla_font = fallback_font(13, 0);
+
+    // Same text top as the vanilla numbers (they sit at inv_y+4 at 1366x768; the 1280 case is
+    // from 0.6.0 and kept as it was).
+    int text_y = (scr->right == 1280) ? (inv_y + 10) : (inv_y + 4);
+    int hidden = panel_n - max_inline;
+
+    // What the bar shows; the image is re-composed only when this changes.
+    struct {
+        void *screen;
+        int x0, inv_y, cap_w, text_y, n, need_btn, hidden, btn_state;
+        HFONT font;
+        int ridx[64];
+        int val[64];
+    } sig;
+    static __typeof__(sig) last_sig;
+    memset(&sig, 0, sizeof sig);
+    sig.screen = screen;
+    sig.x0 = x0;
+    sig.inv_y = inv_y;
+    sig.cap_w = cap_w;
+    sig.text_y = text_y;
+    sig.n = max_inline;
+    sig.need_btn = need_btn;
+    sig.hidden = hidden;
+    sig.btn_state = need_btn ? (g_panel_open ? 2 : (g_hover_btn ? 1 : 0)) : 0;
+    sig.font = vanilla_font;
+    for (int i = 0; i < max_inline; i++) {
+        float val = 0.0f;
+        local_res_value(defs[vis_idx[i]].id, &val);
+        sig.ridx[i] = vis_idx[i];
+        sig.val[i] = (int)val;
+    }
+
+    g_nslots = 0;
+    for (int i = 0; i < max_inline; i++) {
+        int sx = x0 + i * SLOT_W;
+        g_slots[g_nslots].r.left   = sx + SEP_W;
+        g_slots[g_nslots].r.top    = inv_y;
+        g_slots[g_nslots].r.right  = sx + SLOT_W;
+        g_slots[g_nslots].r.bottom = inv_y + BAR_H;
+        g_slots[g_nslots].res_idx  = vis_idx[i];
+        g_nslots++;
+    }
+    g_has_btn = need_btn;
+    int end_x = max_inline * SLOT_W;             // bar coordinates from here on
+    if (need_btn) {
+        g_btn_rect.left   = x0 + end_x + SEP_W;
+        g_btn_rect.top    = inv_y + BOX_IN_TOP;
+        g_btn_rect.right  = x0 + end_x + SEP_W + BTN_IN_W;
+        g_btn_rect.bottom = inv_y + BOX_IN_BOT;
+    }
+    int drawn_w = used_w + END_W;
+
+    if (!g_bar_valid || !g_bar.px || g_bar.w != cap_w || memcmp(&sig, &last_sig, sizeof sig) != 0) {
+        if ((!g_bar.px || g_bar.w != cap_w) && !dib_make(&g_bar, dc, cap_w, BAR_H)) {
+            g_nslots = 0;
+            g_has_btn = 0;
+            return;
+        }
+        // Start from the clean bar, so whatever the last image had beyond this one is gone too.
+        for (int y = 0; y < BAR_H; y++)
+            memcpy(g_bar.px + (size_t)y * g_bar.w, g_art.px + (size_t)y * g_art.w, (size_t)cap_w * 4);
+        for (int i = 0; i < max_inline; i++) {
+            int bx = i * SLOT_W;
+            compose_box(bx, SLOT_W - SEP_W);
+            ResIcon *ic = load_res_icon(defs[vis_idx[i]].icon);
+            const DWORD *ipx = ic ? icon_at_size(ic, ICON_SZ) : NULL;
+            if (ipx) blend_into(&g_bar, ipx, bx + SEP_W + 3, BOX_IN_TOP, ICON_SZ);
+            else draw_icon(g_bar.dc, NULL, bx + SEP_W + 3, BOX_IN_TOP, ICON_SZ);   // diamond
+        }
+        int bend = end_x;
+        if (need_btn) {
+            compose_box(bend, BTN_IN_W);
+            if (sig.btn_state) {
+                DWORD c = sig.btn_state == 2 ? 0x4a3620 : 0x2e2216;     // RGB(74,54,32) / (46,34,22)
+                for (int y = BOX_IN_TOP; y < BOX_IN_BOT; y++)
+                    for (int k = 0; k < BTN_IN_W; k++) g_bar.px[(size_t)y * g_bar.w + bend + SEP_W + k] = c;
+            }
+            bend += btn_w;
+        }
+        // The vanilla end cap (the clean strip's first END_W columns) closes the bar again.
+        for (int y = 0; y < BAR_H; y++)
+            for (int k = 0; k < END_W && bend + k < cap_w; k++)
+                g_bar.px[(size_t)y * g_bar.w + bend + k] = g_art.px[(size_t)y * g_art.w + k];
+
+        // Numbers and the "+N" label: GDI text into our own DIB.
+        GdiFlush();
+        HGDIOBJ of = SelectObject(g_bar.dc, vanilla_font);
+        SetBkMode(g_bar.dc, TRANSPARENT);
+        int ty = text_y - inv_y;
+        for (int i = 0; i < max_inline; i++) {
+            char num[32];
+            snprintf(num, sizeof num, "%d", sig.val[i]);
+            int in_l = i * SLOT_W + SEP_W, in_r = (i + 1) * SLOT_W;
+            // Same 1 px margin as the vanilla numbers (stone "200" ends 1 px before its bevel).
+            RECT tr = { in_l + ICON_SZ + 4, ty, in_r - 1, BOX_IN_BOT };
+            draw_shadow_text(g_bar.dc, num, &tr, DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX, RGB(255, 255, 255));
+        }
+        if (need_btn) {
+            char lbl[24];
+            if (hidden > 0) snprintf(lbl, sizeof lbl, "+%d", hidden);
+            else snprintf(lbl, sizeof lbl, "All");
+            RECT lr = { end_x + SEP_W, ty, end_x + SEP_W + BTN_IN_W, BOX_IN_BOT };
+            draw_shadow_text(g_bar.dc, lbl, &lr, DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX,
+                             sig.btn_state == 2 ? RGB(255, 232, 140) : RGB(255, 255, 255));
+        }
+        SelectObject(g_bar.dc, of);
+        GdiFlush();
+        // Byte 3 = 0 everywhere: opaque on the game's surface (see blend_icon).
+        for (size_t k = 0, n = (size_t)g_bar.w * BAR_H; k < n; k++) g_bar.px[k] &= 0xffffff;
+        last_sig = sig;
+        g_bar_valid = 1;
+    }
+
+    // One write per frame; also covers what the last frame drew beyond this one.
+    int blit_w = drawn_w > g_strip_drawn_w ? drawn_w : g_strip_drawn_w;
+    if (blit_w > cap_w) blit_w = cap_w;
+    BitBlt(dc, x0, inv_y, blit_w, BAR_H, g_bar.dc, 0, 0, SRCCOPY);
+    g_strip_drawn_w = drawn_w;
 
     HGDIOBJ old_font = SelectObject(dc, vanilla_font);
     int old_bk = SetBkMode(dc, TRANSPARENT);
     COLORREF old_col = GetTextColor(dc);
 
-    int text_y = (scr->right == 1280) ? (inv_y + 10) : (inv_y + 4);
-    int icon_y = (scr->right == 1280) ? (inv_y + 8)  : (inv_y + 4);
-
-    g_nslots = 0;
-    for (int i = 0; i < max_inline; i++) {
-        int ridx = vis_idx[i];
-        const WlResourceDef *r = &defs[ridx];
-        int sx = x0 + i * SLOT_W;
-        float val = 0.0f;
-        local_res_value(r->id, &val);
-        char num[32];
-        snprintf(num, sizeof num, "%d", (int)val);
-
-        // The game's own box art: copy the stone box drawn this frame, clear its picture and number,
-        // then our icon in the picture area and the number where the game puts its numbers.
-        if (inven) {
-            int src_l = inv_x + 77 * BOX_SRC_K - 3;
-            // 80 px: the box plus its right bevel (the next box starts 77 px on, like the game's).
-            BitBlt(dc, sx, inv_y, SLOT_W + 3, 25, dc, src_l, inv_y, SRCCOPY);
-            // The stone picture also covers parts of the bevel, so the left part is rebuilt from
-            // one clean column of the box (bevel + black interior, x = +45), stretched.
-            StretchBlt(dc, sx + 3, inv_y, 42, 25, dc, src_l + 45, inv_y, 1, 25, SRCCOPY);
-            // The black interior ends before the right bevel (x = +75); clear all of it so an old,
-            // longer number never shows through (seen as "4" over "9", 2026-11-26).
-            RECT in = { sx + 45, inv_y + BOX_IN_TOP, sx + 75, inv_y + BOX_IN_BOT };
-            HBRUSH black = (HBRUSH)GetStockObject(BLACK_BRUSH);
-            FillRect(dc, &in, black);
-        }
-        (void)icon_y;
-        draw_icon(dc, r->icon, sx + 7, inv_y + BOX_IN_TOP, BOX_IN_BOT - BOX_IN_TOP);
-        RECT tr = { sx + 26, text_y, sx + 69, inv_y + 24 };   // inside the interior, clear of the bevel like vanilla
-        draw_shadow_text(dc, num, &tr, DT_RIGHT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX, RGB(255, 255, 255));
-
-        g_slots[g_nslots].r.left   = sx;
-        g_slots[g_nslots].r.top    = inv_y;
-        g_slots[g_nslots].r.right  = sx + SLOT_W;
-        g_slots[g_nslots].r.bottom = inv_y + 26;
-        g_slots[g_nslots].res_idx  = ridx;
-        g_nslots++;
-    }
-
-    g_has_btn = need_btn;
-    if (need_btn) {
-        int bx = x0 + max_inline * SLOT_W + 2;
-        if (bx + BTN_W > scr->right - 266) bx = x0;
-        g_btn_rect.left   = bx;
-        g_btn_rect.top    = inv_y + 3;
-        g_btn_rect.right  = bx + BTN_W;
-        g_btn_rect.bottom = inv_y + 23;
-
-        COLORREF bg = (g_panel_open || g_hover_btn) ? RGB(74, 54, 32) : RGB(46, 34, 22);
-        HBRUSH br = CreateSolidBrush(bg);
-        FillRect(dc, &g_btn_rect, br);
-        DeleteObject(br);
-        HBRUSH bd = CreateSolidBrush(g_panel_open ? RGB(240, 200, 96) : RGB(180, 146, 74));
-        FrameRect(dc, &g_btn_rect, bd);
-        DeleteObject(bd);
-
-        int hidden = panel_n - max_inline;
-        char lbl[24];
-        if (hidden > 0) snprintf(lbl, sizeof lbl, "+%d", hidden);
-        else snprintf(lbl, sizeof lbl, "All");
-        draw_shadow_text(dc, lbl, &g_btn_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                         g_panel_open ? RGB(255, 232, 140) : RGB(255, 255, 255));
-    }
-
-    // Hover tooltip below the top bar for inline slots (when the panel is closed)
+    // Hover tooltip below the top bar (panel closed): what a box is, or what the "+N" box does.
+    int tip_on = 0, tip_left = 0;
+    char line1[192], line2[256];
+    line2[0] = '\0';
     if (!g_panel_open && g_hover_slot >= 0 && g_hover_slot < g_nslots) {
         const WlResourceDef *r = &defs[g_slots[g_hover_slot].res_idx];
         float val = 0.0f;
         local_res_value(r->id, &val);
-        char line1[192];
         if (r->max > 0.0f)
             snprintf(line1, sizeof line1, "%s: %d / %d", r->name, (int)val, (int)r->max);
         else
             snprintf(line1, sizeof line1, "%s: %d", r->name, (int)val);
-
+        lstrcpynA(line2, r->description, sizeof line2);
+        tip_on = 1;
+        tip_left = g_slots[g_hover_slot].r.left;
+    } else if (!g_panel_open && g_has_btn && g_hover_btn) {
+        int more = panel_n - g_nslots;
+        if (more > 0)
+            snprintf(line1, sizeof line1, "%d more resource%s", more, more == 1 ? "" : "s");
+        else
+            snprintf(line1, sizeof line1, "All resources");
+        lstrcpynA(line2, "Click to show the full list.", sizeof line2);
+        tip_on = 1;
+        tip_left = g_btn_rect.left;
+    }
+    if (tip_on) {
+        // Only the first line of a multi-line description fits the one-line tooltip.
+        char *nl = strchr(line2, '\n');
+        if (nl) *nl = '\0';
         SelectObject(dc, fallback_font(13, 0));
         SIZE s1 = { 0, 0 }, s2 = { 0, 0 };
         GetTextExtentPoint32A(dc, line1, (int)strlen(line1), &s1);
-        int has_desc = r->description[0] != '\0';
-        if (has_desc) GetTextExtentPoint32A(dc, r->description, (int)strlen(r->description), &s2);
+        int has_desc = line2[0] != '\0';
+        if (has_desc) GetTextExtentPoint32A(dc, line2, (int)strlen(line2), &s2);
         int tw = (s1.cx > s2.cx ? s1.cx : s2.cx) + 16;
         if (tw < 100) tw = 100;
-        if (tw > 320) tw = 320;
+        if (tw > 360) tw = 360;
         int th = has_desc ? 42 : 24;
-        int tx = g_slots[g_hover_slot].r.left;
+        int tx = tip_left;
         if (tx + tw > scr->right - 8) tx = scr->right - tw - 8;
         if (tx < 4) tx = 4;
-        RECT tip = { tx, 34, tx + tw, 34 + th };
+        RECT tip = { tx, inv_y + 34, tx + tw, inv_y + 34 + th };
         HBRUSH tbg = CreateSolidBrush(RGB(26, 20, 14));
         HBRUSH tbd = CreateSolidBrush(RGB(186, 150, 76));
         FillRect(dc, &tip, tbg);
@@ -696,10 +995,13 @@ void wl_resbar_paint(void *screen, HDC dc, const RECT *scr) {
         draw_shadow_text(dc, line1, &r1, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX, RGB(255, 240, 180));
         if (has_desc) {
             RECT r2 = { tip.left + 8, tip.top + 21, tip.right - 8, tip.bottom - 3 };
-            draw_shadow_text(dc, r->description, &r2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            draw_shadow_text(dc, line2, &r2, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                              RGB(210, 204, 190));
         }
     }
+    static int prev_hover_btn;
+    if (prev_hover_btn != g_hover_btn && !g_panel_open) trigger_screen_redraw();
+    prev_hover_btn = g_hover_btn;
     if (g_prev_hover_slot != g_hover_slot && !g_panel_open) {
         trigger_screen_redraw();
     }
@@ -715,7 +1017,7 @@ void wl_resbar_paint(void *screen, HDC dc, const RECT *scr) {
         if (g_scroll > max_scroll) g_scroll = max_scroll;
 
         int ph = PANEL_HDR_H + g_vis_rows * PANEL_ROW_H + 10;
-        int px = g_has_btn ? (g_btn_rect.left - PANEL_W / 2 + BTN_W / 2) : x0;
+        int px = g_has_btn ? (g_btn_rect.left - PANEL_W / 2 + BTN_IN_W / 2) : x0;
         if (px + PANEL_W > scr->right - 8) px = scr->right - PANEL_W - 8;
         if (px < 8) px = 8;
         int py = 34;

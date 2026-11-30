@@ -1,0 +1,11 @@
+Put your scenario files here: <mod>\scenarios\<name>.aoe2scenario (.scx also works).
+
+This example's script (scripts\main.lua) runs its objectives in a scenario named
+"Frontier Trial". To make one:
+  1. Main menu > Map Editor > Create Scenario, place a Town Center and a few
+     villagers for player 1 and an enemy for player 2.
+  2. Save it as "Frontier Trial". The game writes
+     <game>\resources\_common\scenario\Frontier Trial.aoe2scenario
+  3. Move that file into this folder. While the mod is enabled it is listed under
+     Single Player > Standard Game > Game: Scenario, and in the Map Editor's load list.
+Wololoader never ships game files; scenarios are your own work.

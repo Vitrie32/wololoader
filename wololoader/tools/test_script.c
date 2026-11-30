@@ -1,15 +1,20 @@
 // Native test of src/script.c (Lua runtime) with the system gcc.
 // Build and run from wololoader/:
 //   mkdir -p $HOME/.cache/wl-test/lua_obj && for f in lapi lcode lctype ldebug ldo ldump lfunc lgc llex lmem lobject lopcodes lparser lstate lstring ltable ltm lundump lvm lzio lauxlib lbaselib lcorolib lmathlib lstrlib ltablib lutf8lib; do gcc -O1 -w -c -o $HOME/.cache/wl-test/lua_obj/$f.o third_party/lua/src/$f.c; done
-//   gcc -O1 -Wall -Wextra -Wno-format-truncation -std=c11 -Itools/fake_windows -Isrc -Ithird_party/lua/src -o $HOME/.cache/wl-test/test_script tools/test_script.c src/script.c src/modsettings.c src/json.c $HOME/.cache/wl-test/lua_obj/*.o -lm && $HOME/.cache/wl-test/test_script
+//   gcc -O1 -Wall -Wextra -Wno-format-truncation -std=c11 -Itools/fake_windows -Isrc -Ithird_party/lua/src -o $HOME/.cache/wl-test/test_script tools/test_script.c src/script.c src/modsettings.c src/json.c src/fastq.c $HOME/.cache/wl-test/lua_obj/*.o -lm && $HOME/.cache/wl-test/test_script
 // Exit code 0 = all checks passed.
 #include "wololoader.h"
+#include "anticheat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "lua.h"
+#include "lauxlib.h"
+#include "lualib.h"
+#include "savestate.c"   // serializer for Game.State (not in the fixed build command)
 
 WlState g_wl;
 BOOL g_wl_vanilla;
@@ -20,6 +25,14 @@ void wl_ui_set_map_capture(int on) { (void)on; }
 void wl_ui_set_unit_control_disabled(int off) { (void)off; }
 int wl_ui_request_restart(void) { return 1; }
 int wl_play_sfx_file(const char *path) { (void)path; return 1; }
+int wl_play_sfx_file_for(const char *path, int ms) { (void)path; (void)ms; return 1; }
+int wl_music_play(const char *path, int loop) { (void)path; (void)loop; return 1; }
+void wl_music_stop(void) {}
+int wl_orders_tag(int id, int group) { (void)id; (void)group; return 1; }
+int wl_music_play_list(const char *const *paths, int n, int loop, int shuffle) { (void)paths; (void)n; (void)loop; (void)shuffle; return 1; }
+int wl_cmd_console(const char *name, int arg) { (void)name; (void)arg; return 1; }
+int wl_mp_is_host(void) { return 0; }
+int wl_mp_rehearsal(void) { return 0; }
 
 // Captured log
 static char g_lines[256][512];
@@ -161,6 +174,19 @@ static int fg_units(int pid, WlUnitInfo *out, int max) {
     for (int i = 0; i < g_nfu && n < max; i++) if (pid == 1) out[n++] = g_fu[i];
     return n;
 }
+// fast queries: the same units as WlUnitRec (returns the total, writes at most max: script.c grows its buffer)
+static int fg_scan(int pid, int lists, WlUnitRec *out, int max) {
+    int n = 0;
+    (void)lists;
+    for (int i = 0; i < g_nfu && pid == 1; i++, n++) {
+        if (n >= max) continue;
+        out[n] = (WlUnitRec){ g_fu[i].id, g_fu[i].x, g_fu[i].y, 40.0f, (short)g_fu[i].type, (short)g_fu[i].cls,
+                              (unsigned char)g_fu[i].owner, (unsigned char)g_fu[i].building, (unsigned char)g_fu[i].state, 0 };
+    }
+    return n;
+}
+static int g_fattack_calls;
+static int fg_attack(int unit, int target) { (void)target; g_fattack_calls++; return unit == 11 ? -1 : 1; }
 static int fg_researched(int pid, short *out, int max) {
     int n = 0;
     for (int i = 0; i < g_nftech && n < max; i++) if (pid == 1) out[n++] = g_ftech[i];
@@ -170,6 +196,9 @@ static const char *g_fmode;
 static int g_fwin_pid, g_fwin_team, g_fwin_calls;
 static int g_fdefeat_pid, g_fdefeat_calls;
 static const char *fg_game_mode(void) { return g_fmode; }
+// scenarios: what 0 = file name, 1 = mod (scenarios.c wl_scenario_info)
+static const char *g_fscen, *g_fscen_mod;
+static const char *fscen_info(int what) { return what == 1 ? g_fscen_mod : g_fscen; }
 static int fg_win_player(int pid, int team) {
     if (pid <= 0) return -1;
     g_fwin_pid = pid; g_fwin_team = team; g_fwin_calls++;
@@ -313,6 +342,20 @@ int main(void) {
     write_mod(6, "events",
         "Game.OnResearch(function(p, id) wl.log('RESEARCH', p.Id, id) end)\n"
         "Game.OnBuildingDone(function(u) wl.log('BUILT', u.Id, u.Type, tostring(u.Built)) end)\n"
+        "Game.OnUnitDied(function(id, p) wl.log('DIED', id, p.Id) end)\n"
+        "Game.OnUnitCreated(function(u) wl.log('BORN', u.Id, u.Type, tostring(u.IsBuilding)) end)\n"
+        "wl.on('t_fast', function()\n"
+        "  local r = Game.UnitsFlat(1)\n"
+        "  wl.log('FLAT', r.N, r.Id[1], r.Type[2], r.X[3], r.Hp[1], r.Class[3], r.Owner[1], tostring(r.Building[1]), tostring(r.Built[2]))\n"
+        "  local b = Game.UnitsFlat({ Game.LocalPlayer }, { Buildings = true, ExceptTypes = { 109 } }) wl.log('FLATB', b.N, b.Id[1])\n"
+        "  wl.log('FLATC', Game.UnitsFlat(1, 'Villager').N, Game.UnitsFlat(1, { Types = {} }).N, Game.UnitsFlat(0).N)\n"
+        "  local s = Game.Snapshot(Game.Players())\n"
+        "  local id, x, y, d, t, o = s:Nearest(3.2, 3.1, 5)\n"
+        "  wl.log('NEAR', s:Count(), id, x, y, tostring(d > 0.2 and d < 0.25), t, o, tostring(s:Nearest(100, 100, 5)))\n"
+        "  wl.log('RANGE', s:InRange(1.5, 1.5, 1).N, s:InRange(2.5, 2.5, 1).Id[2], s:Flat().N, select(1, s:Nearest(400, 400)))\n"
+        "  wl.log('TYPES', #Game.LocalPlayer:UnitsOfTypes({ 12, 83 }), Game.LocalPlayer:UnitsOfTypes({ 83 })[1].ClassName, Game.UnitsOfTypes(1, { 70 }).N)\n"
+        "  wl.log('MANY', Game.AttackMany({ 10, 11, 12 }, 13))\n"
+        "  wl.log('BADCLASS', pcall(Game.UnitsFlat, 1, 'Dragon')) end)\n"
         "wl.on('t_units', function() for _, u in ipairs(Game.LocalPlayer:Units()) do\n"
         "  wl.log('UNIT', u.Id, tostring(u.IsBuilding), tostring(u.Built)) end end)\n");
 
@@ -612,6 +655,32 @@ int main(void) {
     wl_script_event("game_start");                            // new game: first look again
     wl_script_event("every_second");
     CHECK(count_line("[lua:events] BUILT") == built && count_line("[lua:events] RESEARCH") == researched);
+    // ---- fast queries (script.c "Fast unit queries"), unit events through the C tracker ----
+    printf("-- fast queries\n");
+    CHECK(has_line("[lua:events] BORN\t13\t70\ttrue") && count_line("[lua:events] BORN") == 1);   // the house above
+    CHECK(!has_line("[lua:events] DIED"));
+    for (int pass = 0; pass < 2; pass++) {                    // once through units() (old game table), once through scan()
+        fg.scan = pass ? fg_scan : NULL;
+        fg.attack_unit = fg_attack;
+        g_fattack_calls = 0;
+        wl_script_event("t_fast");
+        CHECK(has_line(pass ? "[lua:events] FLAT\t4\t10\t12\t3.0\t40.0\t4\t1\ttrue\ttrue"
+                            : "[lua:events] FLAT\t4\t10\t12\t3.0\t0.0\t4\t1\ttrue\ttrue"));
+        CHECK(has_line("[lua:events] FLATB\t2\t11"));       // buildings without the town center: barracks, house
+        CHECK(has_line("[lua:events] FLATC\t1\t0\t0"));
+        CHECK(has_line("[lua:events] NEAR\t4\t12\t3.0\t3.0\ttrue\t83\t1\tnil"));
+        CHECK(has_line("[lua:events] RANGE\t2\t12\t4\t13"));
+        CHECK(has_line("[lua:events] TYPES\t2\tVillager\t1"));
+        CHECK(has_line("[lua:events] MANY\t2\t1") && g_fattack_calls == 3);
+        CHECK(has_line("[lua:events] BADCLASS\tfalse") && has_line("unknown unit class: Dragon"));
+    }
+    g_fu[1] = g_fu[3]; g_nfu = 3;                             // the barracks (11) is gone, the list order changed
+    wl_script_event("every_second");
+    CHECK(has_line("[lua:events] DIED\t11\t1") && count_line("[lua:events] DIED") == 1);
+    CHECK(count_line("[lua:events] BORN") == 1 && count_line("[lua:events] BUILT") == built);
+    g_fu[3] = (WlUnitInfo){ 20, 5, 5, 4, 0, 83, 1, 2 }; g_nfu = 4;   // a villager is born
+    wl_script_event("every_second");
+    CHECK(has_line("[lua:events] BORN\t20\t83\tfalse") && count_line("[lua:events] DIED") == 1);
     wl_script_set_game(NULL);
     // ---- require attacks and errors ---------------------------------------------------
     printf("-- require attacks\n");
@@ -621,6 +690,16 @@ int main(void) {
     CHECK(has_line("[lua:req] LEN64\tfalse\tnot found"));           // 64 characters is allowed
     CHECK(has_line("[lua:req] NUMBER\tfalse\tmodule '42' not found"));  // a number is a legal name "42"
     CHECK(has_line("[lua:req] MISSING\tfalse\tmodule 'missing.module' not found"));
+    // anti-cheat "loaded scripts" group: a loaded module that no longer matches its file taints
+    // the hash; putting the same bytes back restores it (no history: what runs vs what is on disk)
+    {
+        uint32_t h0 = wl_script_source_hash("req");
+        CHECK(h0 != 0);
+        write_file(9, "scripts/util.lua", "return 'CHEAT'\n");
+        uint32_t h1 = wl_script_source_hash("req");
+        write_file(9, "scripts/util.lua", "return 'U'\n");
+        CHECK(h1 != h0 && wl_script_source_hash("req") == h0);
+    }
     wl_script_event("req_bin");
     CHECK(has_line("[lua:req] BIN\tfalse\t") && has_line("binary chunks are not allowed") && has_line("bin.lua"));
     wl_script_event("req_err");
@@ -776,9 +855,16 @@ int main(void) {
     CHECK(idxA2 >= 0 && rt[idxA2].gen > gen2 && count_rt_cmds() == 2);
     CHECK(find_rt_cmd("rtcmdB", "Tax") == idxB);
 
+    // Anti-cheat content check (anticheat.c): the hash of the Lua sources a mod ran. The same code
+    // gives the same hash after a reload; other code (a hot reload) gives another one.
+    uint32_t src1 = wl_script_source_hash("rtcmdA");
+    CHECK(src1 != 0 && wl_script_source_hash("rtcmdB") != 0 && wl_script_source_hash("no_such_mod") == 0);
+    CHECK(wl_script_reload_mod("rtcmdA", NULL, 0) == 1 && wl_script_source_hash("rtcmdA") == src1);
+
     // Hot reload mod A with no command -> mod A's command removed, mod B's preserved
     write_mod(0, "rtcmdA", "wl.log('RT_A_EMPTY')\n");
     CHECK(wl_script_reload_mod("rtcmdA", NULL, 0) == 1);
+    CHECK(wl_script_source_hash("rtcmdA") != src1);
     CHECK(find_rt_cmd("rtcmdA", "Trade") < 0 && !g_rt_str_set[idxA2]);
     CHECK(find_rt_cmd("rtcmdB", "Tax") == idxB && count_rt_cmds() == 1);
 
@@ -936,6 +1022,208 @@ int main(void) {
     CHECK(g_fwin_calls == 2 && g_fwin_pid == 1 && g_fwin_team == 1);
     CHECK(has_line("[lua:modetest] GM_CMD\ttrue\ttrue\ttrue\tfalse\t"));
     wl_script_set_game(NULL);
+
+    // ---- scenarios (scenarios.c backend through wl_script_set_scenario_fn) ----
+    printf("-- scenarios\n");
+    g_fscen = NULL;
+    g_fscen_mod = NULL;
+    wl_script_set_scenario_fn(fscen_info);
+    write_mod(0, "scentest",
+        "Game.OnStart(function()\n"
+        "  wl.log('SC_START', tostring(Game.Scenario()), tostring(Game.ScenarioMod()),\n"
+        "         tostring(Game.IsScenario('arena')), tostring(Game.IsScenario('Arena.aoe2scenario')),\n"
+        "         tostring(Game.IsScenario('Other')))\n"
+        "end)\n"
+        "Game.OnScenario('ARENA', function() wl.log('SC_ARENA') end)\n");
+    wl_script_restart();
+    wl_script_event("game_start");
+    CHECK(has_line("[lua:scentest] SC_START\tnil\tnil\tfalse\tfalse\tfalse"));
+    CHECK(!has_line("[lua:scentest] SC_ARENA"));
+    g_fscen = "Arena.aoe2scenario";
+    g_fscen_mod = "scentest";
+    wl_script_event("game_start");
+    CHECK(has_line("[lua:scentest] SC_START\tArena.aoe2scenario\tscentest\ttrue\ttrue\tfalse"));
+    CHECK(has_line("[lua:scentest] SC_ARENA"));
+    wl_script_set_scenario_fn(NULL);
+
+
+    // ---- saved-game state: serializer (savestate.c) ----
+    printf("-- saved-game state serializer\n");
+    {
+        lua_State *R = luaL_newstate();
+        luaL_requiref(R, LUA_GNAME, luaopen_base, 1); lua_pop(R, 1);   // (no linit.o in the test objects)
+        luaL_requiref(R, LUA_STRLIBNAME, luaopen_string, 1); lua_pop(R, 1);
+        luaL_requiref(R, LUA_MATHLIBNAME, luaopen_math, 1); lua_pop(R, 1);
+        luaL_requiref(R, LUA_COLIBNAME, luaopen_coroutine, 1); lua_pop(R, 1);
+        char err[256];
+        WlBuf b1 = { 0 }, b2 = { 0 };
+        // nested data, every value type, a cycle and a shared table
+        CHECK(luaL_dostring(R,
+            "local shared = { 1, 2, 3 }\n"
+            "S = { n = 42, f = 0.5, neg = -7, big = math.maxinteger, inf = math.huge, s = 'a\\0b',\n"
+            "  yes = true, no = false, list = { 'x', 'y', { deep = { deeper = 'z' } } },\n"
+            "  [1] = 'one', [2.5] = 'two and a half', [true] = 'T', a = shared, b = shared }\n"
+            "S.self = S\n"
+            "S2 = {}\n"   // the same contents built in another order: same bytes
+            "S2.self = S2; S2.b = shared; S2.a = shared; S2[true] = 'T'; S2[2.5] = 'two and a half'; S2[1] = 'one'\n"
+            "S2.list = { 'x', 'y', { deep = { deeper = 'z' } } }; S2.no = false; S2.yes = true; S2.s = 'a\\0b'\n"
+            "S2.inf = math.huge; S2.big = math.maxinteger; S2.neg = -7; S2.f = 0.5; S2.n = 42\n") == LUA_OK);
+        lua_getglobal(R, "S");
+        CHECK(wl_state_encode(R, -1, &b1, WL_STATE_MAX_BYTES, err, sizeof err));
+        lua_getglobal(R, "S2");
+        CHECK(wl_state_encode(R, -1, &b2, WL_STATE_MAX_BYTES, err, sizeof err));
+        CHECK(b1.n > 0 && b1.n == b2.n && memcmp(b1.p, b2.p, b1.n) == 0);
+        lua_settop(R, 0);
+        CHECK(wl_state_decode(R, b1.p, b1.n, err, sizeof err));
+        lua_setglobal(R, "D");
+        CHECK(luaL_dostring(R,
+            "assert(D.n == 42 and math.type(D.n) == 'integer' and D.f == 0.5 and math.type(D.f) == 'float')\n"
+            "assert(D.neg == -7 and D.big == math.maxinteger and D.inf == math.huge and D.s == 'a\\0b')\n"
+            "assert(D.yes == true and D.no == false and D.list[3].deep.deeper == 'z' and #D.list == 3)\n"
+            "assert(D[1] == 'one' and D[2.5] == 'two and a half' and D[true] == 'T')\n"
+            "assert(D.self == D, 'cycle')\n"
+            "assert(D.a == D.b and D.a[3] == 3, 'shared table')\n") == LUA_OK);
+        // a value at the top level that is not a table works too; NaN as a value
+        lua_settop(R, 0);
+        b2.n = 0;
+        lua_pushnumber(R, 0.0 / 0.0);
+        CHECK(wl_state_encode(R, 1, &b2, 100, err, sizeof err));
+        lua_settop(R, 0);
+        CHECK(wl_state_decode(R, b2.p, b2.n, err, sizeof err) && lua_tonumber(R, -1) != lua_tonumber(R, -1));
+        // errors: functions, userdata, metatables, table keys, depth, size
+        struct { const char *code; const char *msg; } bad[] = {
+            { "return { a = { b = print } }", "Game.State.a.b: a function cannot be saved" },
+            { "return { u = setmetatable({ Id = 5 }, {}) }", "Game.State.u: a table with a metatable" },
+            { "return { [{}] = 1 }", "a table used as a table key cannot be saved" },
+            { "return { co = coroutine.create(print) }", "Game.State.co: a thread cannot be saved" },
+            { "local t = {} local r = t for i = 1, 70 do r.x = {} r = r.x end return t", "nested deeper than 64" },
+            { "return { s = string.rep('x', 1100000) }", "larger than 1048576 bytes" },
+            { "return { [3] = { ['odd key'] = io and io.stdout or print } }", "Game.State[3][\"odd key\"]" },
+        };
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            lua_settop(R, 0);
+            CHECK(luaL_dostring(R, bad[i].code) == LUA_OK);
+            b2.n = 0;
+            int ok = wl_state_encode(R, 1, &b2, WL_STATE_MAX_BYTES, err, sizeof err);
+            if (ok || !strstr(err, bad[i].msg)) printf("  bad[%d]: ok=%d err=%s\n", (int)i, ok, err);
+            CHECK(!ok && strstr(err, bad[i].msg));
+            CHECK(b2.n == 0);                     // nothing half-written
+        }
+        // a big state within the limit: 60 tables deep is fine, 5000 entries fine
+        lua_settop(R, 0);
+        CHECK(luaL_dostring(R, "local t = {} local r = t for i = 1, 60 do r.x = {} r = r.x end r.v = 1\n"
+                               "for i = 1, 5000 do t[i] = { id = i, hp = i * 0.5, name = 'u' .. i } end return t") == LUA_OK);
+        b2.n = 0;
+        CHECK(wl_state_encode(R, 1, &b2, WL_STATE_MAX_BYTES, err, sizeof err));
+        lua_settop(R, 0);
+        CHECK(wl_state_decode(R, b2.p, b2.n, err, sizeof err));
+        lua_setglobal(R, "B");
+        CHECK(luaL_dostring(R, "local r = B for i = 1, 60 do r = r.x end assert(r.v == 1)\n"
+                               "assert(#B == 5000 and B[5000].name == 'u5000' and B[17].hp == 8.5)") == LUA_OK);
+        // damaged data is refused, never half-applied
+        lua_settop(R, 0);
+        for (size_t cut = 1; cut < b1.n; cut += 7) {
+            CHECK(!wl_state_decode(R, b1.p, cut, err, sizeof err));
+            CHECK(lua_gettop(R) == 0);
+        }
+        unsigned char junk[] = { 'H', 1, 0, 0, 0, 'S', 1, 0, 0, 0, 'k', 'Q' };
+        CHECK(!wl_state_decode(R, junk, sizeof junk, err, sizeof err) && strstr(err, "unknown tag"));
+        unsigned char badref[] = { 'H', 1, 0, 0, 0, 'S', 1, 0, 0, 0, 'k', 'R', 9, 0, 0, 0 };
+        CHECK(!wl_state_decode(R, badref, sizeof badref, err, sizeof err) && strstr(err, "bad table reference"));
+        unsigned char extra[] = { 'T', 'T' };
+        CHECK(!wl_state_decode(R, extra, sizeof extra, err, sizeof err) && strstr(err, "extra bytes"));
+        unsigned char huge[] = { 'H', 0xff, 0xff, 0xff, 0x7f };
+        CHECK(!wl_state_decode(R, huge, sizeof huge, err, sizeof err) && strstr(err, "bad table size"));
+        // the block in a saved game file
+        WlBuf blk = { 0 };
+        wl_stateblock_begin(&blk, 123456);
+        wl_stateblock_add(&blk, "modA", "1.3", 2, b1.p, b1.n);
+        wl_stateblock_add(&blk, "modB", "", 0, (const unsigned char *)"T", 1);
+        CHECK(wl_stateblock_finish(&blk));
+        // as at the end of a file: game bytes, then the block
+        WlBuf file = { 0 };
+        wl_buf_put(&file, "GAMEDATA-GAMEDATA-GAMEDATA", 26);
+        wl_buf_put(&file, blk.p, blk.n);
+        uint32_t total = wl_stateblock_size_from_footer(file.p, file.n);
+        CHECK(total == blk.n);
+        CHECK(wl_stateblock_size_from_footer((const unsigned char *)"GAMEDATA-GAMEDATA-GAMEDATA", 26) == 0);
+        static WlStateBlock sb;
+        CHECK(wl_stateblock_parse(file.p + file.n - total, total, &sb, err, sizeof err));
+        CHECK(sb.world_time == 123456 && sb.count == 2);
+        CHECK(strcmp(sb.e[0].mod, "modA") == 0 && strcmp(sb.e[0].mod_version, "1.3") == 0 && sb.e[0].state_version == 2);
+        CHECK(sb.e[0].len == b1.n && memcmp(sb.e[0].data, b1.p, b1.n) == 0);
+        CHECK(strcmp(sb.e[1].mod, "modB") == 0 && sb.e[1].len == 1 && sb.e[1].state_version == 0);
+        blk.p[30] ^= 0x40;                        // one flipped bit: checksum
+        CHECK(!wl_stateblock_parse(blk.p, blk.n, &sb, err, sizeof err) && strstr(err, "checksum"));
+        blk.p[30] ^= 0x40;
+        CHECK(!wl_stateblock_parse(blk.p, blk.n - 1, &sb, err, sizeof err));
+        wl_buf_free(&file);
+        wl_buf_free(&blk);
+        wl_buf_free(&b1);
+        wl_buf_free(&b2);
+        lua_close(R);
+    }
+
+    // ---- saved-game state through the mod API (Game.State, Game.OnSave, Game.OnLoad) ----
+    printf("-- saved-game state API\n");
+    {
+        write_mod(0, "savemodA",
+            "local score, plan = 0, nil\n"
+            "Game.StateVersion = 3\n"
+            "Game.OnStart(function()\n"
+            "  wl.log('SV_START', tostring(Game.IsLoadedGame()), tostring(next(Game.State) ~= nil))\n"
+            "  if not Game.IsLoadedGame() then score = 10 plan = { 'a', 'b' } Game.State.wave = 4 end\n"
+            "end)\n"
+            "Game.OnSave(function() Game.State.score = score Game.State.plan = plan Game.State.units = { 101, 102 } end)\n"
+            "Game.OnLoad(function(st, ver)\n"
+            "  score, plan = st.score, st.plan\n"
+            "  wl.log('SV_LOAD', ver, st.wave, score, plan and plan[2], st.units and #st.units, tostring(st == Game.State))\n"
+            "end)\n"
+            "Game.OnConsoleCommand('svcheck', 'x', function()\n"
+            "  local ok, e = Game.CanSave({ f = print }) wl.log('SV_CHECK', tostring(ok), e)\n"
+            "  ok, e = Game.CanSave({ 1, 2 }) wl.log('SV_CHECK2', tostring(ok), e)\n"
+            "end)\n");
+        write_mod(1, "savemodB",
+            "Game.OnStart(function() if not Game.IsLoadedGame() then Game.State.bad = function() end end end)\n"
+            "Game.OnLoad(function(st, ver) wl.log('SVB_LOAD', tostring(ver), tostring(next(st))) end)\n");
+        g_wl.listed_count = 2;
+        wl_script_restart();
+        wl_script_state_begin_match(0, NULL, 0);
+        wl_script_event("game_start");
+        wl_script_state_after_start();
+        CHECK(has_line("[lua:savemodA] SV_START\tfalse\tfalse"));
+        CHECK(!has_line("SV_LOAD"));
+        wl_script_console_command("svcheck", 0, 1);
+        CHECK(has_line("[lua:savemodA] SV_CHECK\tfalse\tGame.State.f: a function cannot be saved"));
+        CHECK(has_line("[lua:savemodA] SV_CHECK2\ttrue\t"));
+        WlBuf blk = { 0 };
+        CHECK(wl_script_state_collect(&blk, 90000) == 1);     // savemodB cannot be saved
+        CHECK(has_line("[lua:savemodB] Game.State NOT saved: Game.State.bad: a function cannot be saved"));
+        CHECK(strstr(g_last_msg, "its state could not be saved") != NULL);
+        // a new match: fresh state
+        wl_script_game_reset(0);
+        wl_script_state_begin_match(0, NULL, 0);
+        wl_script_event("game_start");
+        CHECK(count_line("SV_START\tfalse\tfalse") == 2);
+        // the saved game is loaded (after a full restart of the runtime, as after quitting the game)
+        wl_script_restart();
+        wl_script_state_begin_match(1, blk.p, blk.n);
+        wl_script_event("game_start");
+        wl_script_state_after_start();
+        CHECK(has_line("[lua:savemodA] Game.State restored"));
+        CHECK(has_line("[lua:savemodA] SV_START\ttrue\ttrue"));
+        CHECK(has_line("[lua:savemodA] SV_LOAD\t3\t4\t10\tb\t2\ttrue"));
+        CHECK(has_line("[lua:savemodB] SVB_LOAD\tnil\tnil"));      // no state of B in the save
+        // a damaged block: nothing restored, OnLoad still told (version nil)
+        blk.p[blk.n - 20] ^= 1;
+        wl_script_state_begin_match(1, blk.p, blk.n);
+        wl_script_event("game_start");
+        wl_script_state_after_start();
+        CHECK(has_line("saved-game state ignored: checksum mismatch"));
+        CHECK(has_line("[lua:savemodA] SV_LOAD\tnil\tnil\tnil"));
+        wl_buf_free(&blk);
+        g_wl.listed_count = 1;
+    }
 
     printf(g_fail ? "TEST FAILED\n" : "TEST PASSED\n");
     return g_fail;

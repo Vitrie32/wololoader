@@ -4357,6 +4357,8 @@
     try {
       const editor = window.ScGraph.mount(container, graphData.graph, {
         catalog: S.state.catalog,
+        // scenario pickers of "When my scenario starts" / "Is it my scenario?" (scenarios.js)
+        scenarios: () => (window.ScScenarios ? window.ScScenarios.names().map(window.ScScenarios.stem) : []),
         onChange: (newGraph) => {
           graphData.graph = newGraph;
           graphData.dirty = true;
@@ -5433,12 +5435,16 @@
     window.BasicWorkspace = {
       renderCivCards, emptyCard, escapeHtml, getElementTypeName, civGroupHtml,
       newElement: showNewElementDialog,
+      promptNewElement,   // 'civilization', 'game_civ', 'unique_unit', ... (studio.js: New mod wizard)
       createNewScript,
       openScript(file) {
         const title = file.replace(/\.json$/, '').replace(/[-_]+/g, ' ');
         openElementEditor({ type: 'script', id: `script:${file}`, title, file });
       },
       leaveEditor() { currentElement = null; renderToken++; },
+      // studio.js undo/redo: the open element editor is drawn again from the restored data
+      currentElement() { return currentElement; },
+      reopen(element) { if (element) openElementEditor(element); },
       editorOpen() { return !!currentElement; },
       visualScripts() {
         return [...loadedGraphs.values()].map(g => ({ slug: g.slug, file: g.slug + '.json', name: g.graph && g.graph.name, dirty: g.dirty }));

@@ -21,6 +21,7 @@ The game runs on Linux through Steam + Proton; the user tests in-game, agents ca
 | `wololoader/src/json.c/.h` | Small JSON parser shared by the builder and the DLL. |
 | `wololoader/src/zlib_game.c` | Raw deflate/inflate via the game's `zlibwapi.dll` (zlib 1.2.7, `__stdcall`). |
 | `wololoader/src/autobuild.c` | At start: fingerprints mods, rebuilds `cache\` with datbuild when they changed; on error uses the original dat. |
+| `wololoader/src/savestate.c/.h`, `savegame.c` | Mod script state in saved games (`Game.State`): serializer + block format, appended to `.aoe2spgame`/`.aoe2mpgame` via file-import hooks. |
 | `wololoader/src/crash.c` | Vectored exception logger (writes EIP, registers, exe return addresses to the log). |
 | `wololoader/src/shell.c` | Opens folders (`winebrowser` under Wine, `ShellExecute` on Windows). |
 | `wololoader/tools/datfile.py` | Reference Genie dat parser/serializer (full round trip verified). |

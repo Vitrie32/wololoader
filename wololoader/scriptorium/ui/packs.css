@@ -1,0 +1,86 @@
+/* ==========================================================================
+   Scriptorium v2 — Mod Packs page (same palette and pieces as hub.css)
+   ========================================================================== */
+
+.packs-layout {
+  display: grid;
+  grid-template-columns: minmax(320px, 1fr) minmax(320px, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+
+@media (max-width: 1000px) {
+  .packs-layout { grid-template-columns: 1fr; }
+}
+
+.packs-col {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.packs-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 20px;
+  background: var(--surface-1);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+
+.packs-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 46vh;
+  overflow-y: auto;
+  background: var(--surface-1);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+
+.packs-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.packs-row:last-child { border-bottom: 0; }
+.packs-row:hover { background: var(--surface-2); }
+.packs-row input { flex: none; width: 16px; height: 16px; }
+.packs-row-name { font-weight: 600; }
+.packs-row-meta { flex: 1; min-width: 0; color: var(--text-2); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.packs-pin {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-2);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.packs-help {
+  margin: 0;
+  color: var(--text-2);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.packs-code {
+  width: 100%;
+  resize: vertical;
+  word-break: break-all;
+  font-size: 13px;
+}
+
+.packs-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}

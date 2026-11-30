@@ -1,5 +1,6 @@
 /* ==========================================================================
-   Scriptorium theme: a quiet, dark editor (in the family of Godot / Figma), with one warm
+   (0.7.5: studio.css, loaded after this file, now sets the tokens: parchment and wood. The rules
+   here still give the layout.) Scriptorium theme: a quiet, dark editor (in the family of Godot / Figma), with one warm
    accent. Loaded after app.css, graph.css and basic.css and overrides their look; layout
    rules there stay. Serif only for the app name. The in-game description preview keeps the
    game's parchment on purpose (it shows how the text will look in the game).

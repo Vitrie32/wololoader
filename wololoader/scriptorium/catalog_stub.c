@@ -184,3 +184,19 @@ void sc_catalog_free(ScCatalog *c) {
     free(c->techs);
     memset(c, 0, sizeof(*c));
 }
+
+// Sprite Studio lookups: the stub has no graphics table.
+const char *const SC_ANIM_NAME[SC_ANIM_COUNT] = {
+    "standing", "standing2", "dying", "decay", "walking", "running", "attack"
+};
+
+int sc_catalog_unit_anims(const ScCatalog *c, int civ_id, int unit_id, int out[SC_ANIM_COUNT]) {
+    (void)c; (void)civ_id; (void)unit_id;
+    for (int i = 0; i < SC_ANIM_COUNT; i++) out[i] = -1;
+    return -1;
+}
+
+const ScGraphic *sc_catalog_graphic(const ScCatalog *c, int graphic_id) {
+    (void)c; (void)graphic_id;
+    return NULL;
+}

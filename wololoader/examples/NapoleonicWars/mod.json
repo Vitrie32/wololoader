@@ -1,0 +1,186 @@
+{
+  "name": "Napoleonic Wars",
+  "version": "1.5",
+  "author": "Wololoader",
+  "description": "Gunpowder-age battle mode for 1v1, team games and games against the computer, on its own map of open farmland, rivers with fords, hills and villages. Every side starts in a military camp (headquarters, barracks, stable, artillery park, tents, wagons and a palisade) with a corps of Hand Cannoneers, Janissary grenadiers, Hussars, Cuirassiers and Bombard Cannons; there are no villagers: the war chest pays more for every objective you hold. Hold the lettered objectives to earn Victory Points; the first side to the target wins. Line, Square and Column are new formations in the game's formation buttons (Alt+L, Alt+S, Alt+K): drilled troops march in formation, hold the line, fire by rank and close their gaps; muskets reach farther in this mode. Volley (Alt+V) and charge (Alt+C). Raise regiments at the headquarters (page 2). Reinforcements, General Winter and the Grande Armee come on a timetable, and the computer generals form lines, take objectives and fire volleys too.",
+  "enabled": true,
+  "resources": [
+    {
+      "id": "nw_vp",
+      "name": "Victory",
+      "icon": "icons/vp.png",
+      "start": 0,
+      "max": 0,
+      "show": true,
+      "game_mode": "napoleonic_wars",
+      "description": "Victory Points of your side. Every held objective adds points each second (the middle one counts double); the first side to the target wins."
+    },
+    {
+      "id": "nw_state",
+      "name": "Napoleonic Wars save data",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "napoleonic_wars",
+      "description": "Internal: 1 once the mode has set up the match (a loaded game does not get a second corps)."
+    },
+    {
+      "id": "nw_obj",
+      "name": "Napoleonic Wars objectives",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "napoleonic_wars",
+      "description": "Internal: objective positions for a loaded game (one per player slot, x * 1000 + y + 1)."
+    },
+    {
+      "id": "nw_caps",
+      "name": "Napoleonic Wars objectives taken",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "napoleonic_wars",
+      "description": "Internal: objectives this player took (statistics)."
+    },
+    {
+      "id": "nw_regs",
+      "name": "Napoleonic Wars regiments raised",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "napoleonic_wars",
+      "description": "Internal: regiments this player raised at the Town Center (statistics)."
+    },
+    {
+      "id": "nw_frozen",
+      "name": "Napoleonic Wars lost to winter",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "napoleonic_wars",
+      "description": "Internal: soldiers this player lost to General Winter (statistics)."
+    },
+    {
+      "id": "nw_drill",
+      "name": "Napoleonic Wars drill orders",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "napoleonic_wars",
+      "description": "Internal: Form Line, Form Square, Volley and Charge orders this player gave (statistics)."
+    }
+  ],
+  "game_modes": [
+    {
+      "id": "napoleonic_wars",
+      "name": "Napoleonic Wars",
+      "description": "Gunpowder armies in the Imperial Age on open farmland with rivers. Each side starts in a military camp without villagers. Hold the lettered objectives to earn Victory Points and money; the first side to the target wins. Formations Line, Square, Column in the formation buttons (Alt+L, Alt+S, Alt+K; then right-click: march in formation), Alt+V volley, Alt+C charge. Regiments at the headquarters (page 2).",
+      "script_event": true,
+      "default_visibility": "normal",
+      "player_start": "nothing",
+  "defeat_grace": 20,
+      "map": {
+        "script": "resources/_common/random-map-scripts/NapoleonicField.rms",
+        "base": "arabia",
+        "lock": true
+      },
+      "music": {
+        "tracks": [
+          "sounds/british_grenadiers.mp3"
+        ],
+        "shuffle": false,
+        "setting": "music"
+      }
+    }
+  ],
+  "settings": [
+    {
+      "id": "victory_points",
+      "name": "Victory Points to win",
+      "type": "number",
+      "min": 300,
+      "max": 5000,
+      "step": 100,
+      "default": 2500
+    },
+    {
+      "id": "objectives",
+      "name": "Objectives",
+      "type": "choice",
+      "choices": [
+        "Few",
+        "Normal"
+      ],
+      "default": "Normal"
+    },
+    {
+      "id": "corps",
+      "name": "Starting corps",
+      "type": "choice",
+      "choices": [
+        "None",
+        "Small",
+        "Normal",
+        "Large"
+      ],
+      "default": "Normal"
+    },
+    {
+      "id": "start_age",
+      "name": "Starting age",
+      "type": "choice",
+      "choices": [
+        "Castle",
+        "Imperial"
+      ],
+      "default": "Imperial"
+    },
+    {
+      "id": "start_bonus",
+      "name": "Extra starting Food, Wood and Gold (each)",
+      "type": "number",
+      "min": 0,
+      "max": 5000,
+      "step": 250,
+      "default": 1000
+    },
+    {
+      "id": "rearm",
+      "name": "Re-arm archers with muskets (Archers become Hand Cannoneers, Cavalry Archers become Conquistadors)",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "id": "events",
+      "name": "Era events (reinforcements, General Winter, Grande Armee)",
+      "type": "choice",
+      "choices": [
+        "On",
+        "No winter",
+        "Off"
+      ],
+      "default": "On"
+    },
+    {
+      "id": "music",
+      "name": "March music (The British Grenadiers, loops; the Music volume slider applies)",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "id": "reinforce_minutes",
+      "name": "Minutes between reinforcements",
+      "type": "number",
+      "min": 2,
+      "max": 10,
+      "step": 1,
+      "default": 4
+    }
+  ]
+}

@@ -112,6 +112,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     }
     // No wl_autobuild() here: see wl_civs_ensure() in civs.c (R6030 in DllMain).
     wl_install_file_hooks();
+    wl_install_savegame();   // mod script state in saved games (after the file hooks: chained)
     wl_icons_build();      // mod icons appended to interface SLPs (redirects)
     wl_script_set_cmd_icon_fn(wl_cmd_icon_index);
     wl_install_taunts();
@@ -124,16 +125,18 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     wl_install_mods_screen();
     wl_install_history();
     wl_install_victory();
+    wl_install_mode_stats();   // Game.SetModeStats tab on the statistics screen (ui_stats.c)
     // Gameplay/UI features of the "Wololoader Base" mod (basemod.c), each can be switched off.
     wl_install_gamecmd();   // command executor hook: Lua game commands + overflow clones
     if (wl_feature("popcap_1000")) wl_install_popcap();
     if (wl_feature("selection_250")) { wl_install_overflow(); wl_install_selpanel(); }
     if (wl_feature("formations_tab")) wl_install_formtab();
     wl_install_lua_game();
+    wl_install_orders();     // Game.TagUnits / Game.OnGroupOrder (orders.c)
     wl_install_uikit();
+    if (wl_feature("camera_zoom")) wl_install_zoom();
     wl_install_resources();
     wl_install_buildpage();
-    wl_install_mp_guard();
     wl_install_mp_check();
 #ifdef WL_SELTRACE
     wl_log("TRACE BUILD: Selection field access tracing enabled");

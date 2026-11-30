@@ -225,7 +225,14 @@ void wl_resources_ensure(void) {
         g_res_loading = 0;
         return;
     }
-    // Detect cache rebuilds (e.g. after main-menu hot reload) via build.stamp.
+    // Detect cache rebuilds (e.g. after main-menu hot reload) via build.stamp. At most once a
+    // second: this runs several times per frame from the resource bar paint (uikit.c paint
+    // hook -> wl_resbar_active / wl_resbar_paint), and each check was an fopen on the game
+    // thread (about 5 per frame, found 2026-11-28). A rebuild only happens in menus.
+    static DWORD last_check;
+    DWORD now = GetTickCount();
+    if (now - last_check < 1000) return;
+    last_check = now;
     char cur_stamp[64];
     read_stamp(cur_stamp);
     if (strcmp(cur_stamp, g_res_stamp) != 0) {

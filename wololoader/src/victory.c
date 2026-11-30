@@ -96,6 +96,7 @@ static int play_victory_file(void *self, void *ss, const char *path) {
 static void __fastcall hook_play_endgame_music(void *self, void *edx) {
     (void)edx;
     if (*(int *)((char *)self + 0x738) != 0) return;
+    wl_sound_end_match();   // a mod's music and sound files end with the match (luagame.c)
 
     void *ss = *(void **)ADDR_SOUND_SYSTEM;
     void *game = *(void **)ADDR_GAME_PTR;

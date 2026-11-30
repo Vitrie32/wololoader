@@ -1,6 +1,6 @@
 {
   "name": "Age of Miracles",
-  "version": "1.0",
+  "version": "1.2",
   "author": "Wololoader",
   "description": "Adds the Age of Miracles lobby game mode. Monks generate Faith every 10 seconds, spent at the Monastery on Miracles (Bountiful Harvest, Holy Warriors, Plague, Divine Favour). First player to reach the Faith target wins!",
   "enabled": true,
@@ -12,6 +12,7 @@
       "start": 0,
       "max": 0,
       "show": true,
+      "game_mode": "age_of_miracles",
       "description": "Generated every 10 seconds by Monks (+1) and Monks with Relics (+3). Spend at the Monastery or reach the target to win."
     }
   ],

@@ -1,8 +1,8 @@
 {
   "name": "Clash of Empires",
-  "version": "2.0",
+  "version": "3.2",
   "author": "Wololoader",
-  "description": "Clash of Clans style attack mode (2 players: Attacker vs Defender). The whole map is visible. You have no village: pick troops with unit icons from the bottom deployment bar and click anywhere on the map to spawn them! Destroy the enemy village in the middle to load a brand-new random map at the next level. Lose all your units and it is over.",
+  "description": "Clash of Clans style raids (2 players: Attacker vs a computer Defender). The whole map is visible and you have no village: fill your Army Camp from the troop bar at the bottom and click the map outside the red zone to send troops in. They fight on their own: swordsmen and archers take the nearest building, scouts the economy, knights and siege the defences, petards the walls. Earn stars before the raid clock runs out (50% destroyed, Town Center down, 100%). One star clears the level and the next raid is on a new map with a bigger village.",
   "enabled": true,
   "resources": [
     {
@@ -13,17 +13,27 @@
       "max": 0,
       "show": true,
       "game_mode": "clash_of_empires",
-      "description": "Current level of Clash of Empires. Each level generates a new random map with a stronger village."
+      "description": "The level of the raid. Every level is a new random map with a bigger village."
     },
     {
       "id": "coe_army",
-      "name": "Army Points",
+      "name": "Army Camp",
       "icon": "icons/army.png",
       "start": 0,
       "max": 0,
       "show": true,
       "game_mode": "clash_of_empires",
-      "description": "Spend Army Points on the bottom troop bar: select a unit card and click on the map to deploy it."
+      "description": "Space left in your Army Camp. Every troop takes space (1 for a swordsman, 5 for a ram): pick a card in the troop bar and click the map to send it."
+    },
+    {
+      "id": "coe_stars",
+      "name": "Stars",
+      "icon": "icons/stars.png",
+      "start": 0,
+      "max": 0,
+      "show": true,
+      "game_mode": "clash_of_empires",
+      "description": "Stars won in all raids so far: 50% destroyed, the Town Center destroyed and 100% destroyed give one star each."
     },
     {
       "id": "coe_state",
@@ -40,12 +50,18 @@
     {
       "id": "clash_of_empires",
       "name": "Clash of Empires",
-      "description": "Clash of Clans in Age of Empires! 2 players only (Player 1 Attacker with no village vs Player 2 Defender). Full map visible. Pick a unit from the bottom bar and click the map to deploy. Destroy the village to advance to a new random map!",
+      "description": "Clash of Clans in Age of Empires! Player 1 raids a computer village with a small army: fill the Army Camp, click the map to deploy, and win stars before the clock runs out (50%, Town Center, 100%). One star and the next level waits on a new map.",
       "script_event": true,
       "player_count": 2,
       "enemy_player": true,
+      "player_start": "nothing",
       "no_auto_defeat": true,
       "reveal_map": true,
+      "music": {
+        "tracks": ["sounds/music/battle_march.mp3", "sounds/music/land_of_fearless.mp3", "sounds/music/heroes_theme.mp3"],
+        "shuffle": false,
+        "setting": "music"
+      },
       "map": {
         "base": "arena",
         "min_size": "small",
@@ -56,10 +72,20 @@
   ],
   "settings": [
     {
+      "id": "music",
+      "name": "Raid music (3 tracks in turn: PlayOnLoop, Alexander Zhelanov, CC-BY; the Music volume slider applies)",
+      "type": "bool",
+      "default": true
+    },
+    {
       "id": "difficulty",
-      "name": "Difficulty (army points you get)",
+      "name": "Difficulty (Army Camp size and defenders)",
       "type": "choice",
-      "choices": ["Easy", "Normal", "Hard"],
+      "choices": [
+        "Easy",
+        "Normal",
+        "Hard"
+      ],
       "default": "Normal"
     },
     {
@@ -70,6 +96,15 @@
       "max": 30,
       "step": 1,
       "default": 1
+    },
+    {
+      "id": "lives",
+      "name": "Lives (failed raids allowed)",
+      "type": "number",
+      "min": 1,
+      "max": 9,
+      "step": 1,
+      "default": 3
     },
     {
       "id": "levels",

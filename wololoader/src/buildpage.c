@@ -110,11 +110,21 @@ static int civ_matches(int want, int actual) {
 typedef void (__thiscall *PanelRefresh_t)(void *screen);
 static int g_shared_view;
 
+// A runtime command is live when registered and, with Game.AddCommand mode = "key", only while
+// that game mode runs (wl_gamemode_current_key, NULL for vanilla games): a mode's shop must not
+// show in other games even if its script did not remove it.
+static int wl_rt_cmd_active(const WlRuntimeCmd *rc) {
+    if (!rc->used) return 0;
+    if (!rc->mode[0]) return 1;
+    const char *m = wl_gamemode_current_key();
+    return m && strcmp(m, rc->mode) == 0;
+}
+
 static int building_has_shared(int bldg_id, int civ) {
     int nr = 0;
     const WlRuntimeCmd *rc = wl_rt_commands(&nr);
     for (int i = 0; i < nr; i++)
-        if (rc[i].used && rc[i].shared && rc[i].building == bldg_id && civ_matches(rc[i].civ, civ)) return 1;
+        if (wl_rt_cmd_active(&rc[i]) && rc[i].shared && rc[i].building == bldg_id && civ_matches(rc[i].civ, civ)) return 1;
     return 0;
 }
 
@@ -157,14 +167,25 @@ void wl_bp_panel_refresh(void *orig, void *screen) {
 }
 
 static PanelRefresh_t o_panel_refresh;
+void wl_formations_place(void *screen);
+// The formations page 5 (Formations tab, formtab.c) is built by 0x6bcd60 __thiscall(screen), plain
+// ret (0x6bcfcc), prologue 55 8b ec 6a ff; its only caller is the click dispatcher's case 0x0a
+// (0x6c01f2). The mods' formations are added after it.
+static PanelRefresh_t o_form_page;
+static void __fastcall form_page_hook(void *screen, void *edx) {
+    (void)edx;
+    o_form_page(screen);
+    wl_formations_place(screen);
+}
 static void __fastcall panel_refresh_hook(void *screen, void *edx) {
     (void)edx;
     wl_bp_panel_refresh((void *)o_panel_refresh, screen);
+    wl_formations_place(screen);       // mods' formations next to the game's (below)
 }
 
 // In the shared view only commands marked shared count (buttons, pages, Next Page).
 static int rt_visible(const WlRuntimeCmd *rc) {
-    return rc->used && (!g_shared_view || rc->shared);
+    return wl_rt_cmd_active(rc) && (!g_shared_view || rc->shared);
 }
 
 // Active building command-page filter context (set during bldg_panel_hook -> o_bldg_panel).
@@ -551,6 +572,18 @@ static void __fastcall bldg_panel_hook(void *screen, void *edx) {
             if (buttons[k] && *(int *)((char *)buttons[k] + 0x720)) { set_button_visible(buttons[k], 0); need_finalize = 1; }
     }
 
+    // Pages 2+: the game adds its own Gather Point (slot 5) / Unload (slot 10) / Back to Work / Town
+    // Bell buttons on every page it builds, so they covered mod buttons in those slots there (the
+    // Castle's War Office of Napoleonic Wars lost its 5th regiment, Last Stand's Mystery Box its
+    // slot; hovering showed "Set Gather Point"). They belong to page 1: hidden on the mods' pages.
+    // The Market's Sell/Buy labels (slots 6, 11) are text panels of the game and stay protected.
+    if (g_bldg_active_page > 1) {
+        for (int k = 0; k < 15; k++) {
+            if (id == 84 && (k == 5 || k == 10)) continue;
+            if (is_protected_builtin(id, k, buttons[k])) { set_button_visible(buttons[k], 0); need_finalize = 1; }
+        }
+    }
+
     // 0x6bb100 already filtered train/research commands at the source (0x6bb507/0x6bb703)
     // and called 0x6bf840. Now add active-page Lua buttons, apply disable/hide conditions
     // only to slots that were actually populated, and add Next Page when >1 page exists.
@@ -627,6 +660,54 @@ static void __fastcall bldg_panel_hook(void *screen, void *edx) {
     g_in_bldg_panel--;
 }
 
+// ---- Custom formations (Game.AddFormation: Game.AddCommand with building = "formation") ----
+// The unit command panel shows the game's formation buttons (actions 0x53 Horde .. 0x57 Flank, read
+// as formtab.c does from [btn + state * 0x70 + 0x1a8]) on page 1 (slots 10..13) or, with the
+// Formations tab (formtab.c), on the formations page 5. Wherever they are, the mods' formations are
+// added in the free slots after them ([btn+0x720] == 0 = not populated), with 0x6c9200 like every
+// Lua button, and 0x6bf840 applies the visibility. A click comes back through command_hook as a
+// runtime command (WL_RT_LUA_CMD + index): Game.OnCommand(name) runs with no building (id -1);
+// the script reads the selection (Game.Selected) and orders the units. Local only, like every
+// command button; the script's orders are normal game commands.
+void wl_formations_place(void *screen) {
+    int nr = 0;
+    const WlRuntimeCmd *rcmds = wl_rt_commands(&nr);
+    int any = 0;
+    for (int i = 0; i < nr && !any; i++) any = rcmds[i].building == WL_RT_FORMATION && wl_rt_cmd_active(&rcmds[i]);
+    if (!any) return;
+    void **buttons = (void **)((char *)screen + 0xb14);
+    int last = -1;
+    for (int k = 0; k < 15; k++) {
+        void *b = buttons[k];
+        if (!b || *(int *)((char *)b + 0x720) == 0) continue;
+        int act = button_action(b);
+        if (act >= 0x53 && act <= 0x57) last = k;
+    }
+    if (last < 0) return;                       // no formation buttons on this page: not a military unit
+    AddButton_t add = (AddButton_t)0x6c9200;
+    DWORD sheet = *(DWORD *)((char *)screen + 0xab4);
+    int placed = 0;
+    for (int i = 0; i < nr; i++) {
+        const WlRuntimeCmd *rc = &rcmds[i];
+        if (rc->building != WL_RT_FORMATION || !wl_rt_cmd_active(rc)) continue;
+        int is_avail = rc->cond_name[0] ? wl_script_eval_condition(rc->cond_name, -1) : 1;
+        if (!is_avail && strcmp(rc->cond_action, "hide") == 0) continue;
+        int slot = -1;
+        for (int k = 1; k <= 14 && slot < 0; k++) {          // after the game's formations, wrapping
+            int s2 = (last + k) % 15;
+            if (s2 == 14) continue;                            // slot 15: the game's page / back button
+            void *b = buttons[s2];
+            if (!b || *(int *)((char *)b + 0x720) == 0) slot = s2;
+        }
+        if (slot < 0) break;
+        add(screen, sheet, (DWORD)slot, (DWORD)rc->icon, (DWORD)(WL_RT_LUA_CMD + i), rc->gen,
+            1, (DWORD)rc->help_sid, 0xad0380, 0, 0, (DWORD)-1, 0, 0, 0, 0, 0);
+        if (buttons[slot]) set_button_disabled(buttons[slot], is_avail ? 0 : 1);
+        placed++;
+    }
+    if (placed) ((FinalizeVisibility_t)ADDR_FINALIZE_VISIBILITY)(screen);
+}
+
 static void __fastcall command_hook(void *screen, void *edx, int cmd, int a, int b) {
     (void)edx;
     if (cmd == WL_MODS_CMD) { wl_buildpage_open(screen); return; }
@@ -682,8 +763,13 @@ static void __fastcall command_hook(void *screen, void *edx, int cmd, int a, int
         int idx = cmd - WL_RT_LUA_CMD;
         int unit_id = -1;
         g_click_shared = idx < nr && rcmds[idx].shared;
-        int valid = idx < nr && rcmds[idx].used &&
-            validate_cmd_unit(screen, rcmds[idx].building, rcmds[idx].civ, rcmds[idx].cond_name, &unit_id);
+        int valid;
+        if (idx < nr && rcmds[idx].building == WL_RT_FORMATION)      // a mod's formation (no building)
+            valid = wl_rt_cmd_active(&rcmds[idx]) &&
+                    (!rcmds[idx].cond_name[0] || wl_script_eval_condition(rcmds[idx].cond_name, -1));
+        else
+            valid = idx < nr && wl_rt_cmd_active(&rcmds[idx]) &&
+                validate_cmd_unit(screen, rcmds[idx].building, rcmds[idx].civ, rcmds[idx].cond_name, &unit_id);
         g_click_shared = 0;
         if (valid) {
             char name[64];
@@ -756,6 +842,11 @@ void wl_install_buildpage(void) {
             wl_log("buildpage: 0x6c9dc0 bytes differ (%02x %02x %02x %02x %02x / %02x %02x %02x), shared commands off",
                    ((BYTE *)0x6c9dc0)[0], ((BYTE *)0x6c9dc0)[1], ((BYTE *)0x6c9dc0)[2], ((BYTE *)0x6c9dc0)[3], ((BYTE *)0x6c9dc0)[4],
                    ((BYTE *)0x6c9ec1)[0], ((BYTE *)0x6c9ec1)[1], ((BYTE *)0x6c9ec1)[2]);
+    }
+    {
+        static const BYTE b_form[] = { 0x55, 0x8b, 0xec, 0x6a, 0xff, 0x68, 0x42, 0xb4, 0x95, 0x00 };
+        if (!memcmp((void *)0x6bcd60, b_form, sizeof b_form)) o_form_page = (PanelRefresh_t)wl_hook(0x6bcd60, form_page_hook, 5);
+        else wl_log("buildpage: unexpected bytes at 0x6bcd60, mods' formations not on the formations page");
     }
     // Verified prologue at 0x6c6490 (refresh active command panel):
     // push esi; mov esi,ecx; mov ecx,[0xaf2c58]; call 0x540c90

@@ -106,6 +106,7 @@ typedef struct {
     int cheats;        // 0 or 1
     int auto_launch;   // 1 = click Start automatically, 0 = stop on GameSetupScreen
     int game_mode;     // -1 = leave as is, else a mode id (custom modes via their key, gamemodes.c)
+    char scenario[MAX_PATH]; // "" = random map, else a scenario file name (scenarios.c)
 } AutostartCfg;
 
 // Case-insensitive match ignoring spaces, underscores, and hyphens.
@@ -312,6 +313,14 @@ static int parse_autostart_json(const char *text, AutostartCfg *cfg) {
     cfg->visibility  = parse_visibility(wl_json_get(root, "reveal_map"));
     cfg->cheats      = 1;
     cfg->auto_launch = 1;
+    // "scenario": "Mod/Name.aoe2scenario" (or "Name", extension looked up): a mod's scenario
+    // (scenarios.c). The scenario then decides map, players and civs.
+    cfg->scenario[0] = 0;
+    {
+        const char *sc = wl_json_str(wl_json_get(root, "scenario"), NULL);
+        if (sc && sc[0] && !wl_scenario_resolve(sc, cfg->scenario, sizeof cfg->scenario))
+            wl_log("autostart: scenario '%s' not found in an enabled mod or the game folder (ignored)", sc);
+    }
 
     const WlJsonVal *v_ai = wl_json_get(root, "ai");
     if (v_ai && v_ai->type == WL_JSON_NUMBER) {
@@ -481,6 +490,8 @@ static void launch_sp_game(const AutostartCfg *cfg) {
         }
     }
 
+    if (cfg->scenario[0]) wl_scenario_prepare_settings(settings, cfg->scenario);   // mode 3 + file name
+
     // 6. Create and show GameSetupScreen (exact sequence from 0x6e373c..0x6e3782).
     void *scr = ((GameNew_t)ADDR_GAME_NEW)(GAMESETUP_SIZE);
     if (!scr) {
@@ -498,6 +509,8 @@ static void launch_sp_game(const AutostartCfg *cfg) {
     ((SetCurrentScreen_t)ADDR_SCREEN_SET_CURRENT)(mgr, scr);
     release_refcounted(settings);
     wl_log("autostart: GameSetupScreen %p active", scr);
+    if (cfg->scenario[0] && !wl_scenario_refresh_setup(scr, settings))
+        wl_log("autostart: scenario '%s' could not be selected", cfg->scenario);
 
     // 7. Arm single-player game launch via the Start Game button handler (0x655180).
     //    This runs full validation (0x6554c0) and sets scr+0x8a4 so GameSetupScreen::action
@@ -554,6 +567,7 @@ static void check_autostart_file(void) {
 static void __fastcall hook_mainmenu_tick(void *self, void *edx) {
     (void)edx;
     g_orig_menu_tick(self);
+    wl_sound_end_match();   // back in the main menu: a mod's music and sound files end (no-op when none plays)
 
     if (g_running) return;
     // Never run while an in-game GameScreen exists.

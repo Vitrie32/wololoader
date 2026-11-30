@@ -1,0 +1,7 @@
+{
+  "name": "Scenario Example",
+  "version": "1.0",
+  "author": "Wololoader",
+  "description": "How a mod ships a scenario and scripts it. Save a scenario named 'Frontier Trial' into this mod's scenarios folder; its Lua objectives (villagers, Feudal Age, hold out) then run whenever that scenario is played.",
+  "enabled": true
+}

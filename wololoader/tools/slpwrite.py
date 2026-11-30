@@ -6,12 +6,15 @@ shadow runs. Command bytes (checked against openage's decoder, slp.pyx create_pa
   greater skip (n>>8)<<4 | 3, n & 0xff            greater copy (n>>8)<<4 | 2, n & 0xff, + n bytes
   player list  n<<4 | 6 (n 1..15, else 6 then n) + n bytes (palette index of player 1's ramp)
   shadow       n<<4 | 0x0b (n 1..15, else 0x0b then n)
+  outline 1    0x4e (one pixel), 0x5e then n (n 2..255)   outline 2: 0x6e, 0x7e then n
   end of row   0x0f
 Frame: header "2.0N", frame count, 24-byte comment; 32-byte frame info (command table offset,
 outline table offset, palette offset, properties, width, height, hotspot x, hotspot y); outline
 table (left/right transparent counts per row, 0x8000 = empty row); command table (u32 per row).
 
-A frame is given as rows of pixels: None = transparent, ("c", index), ("p", index), ("s", 0).
+A frame is given as rows of pixels: None = transparent, ("c", index), ("p", index), ("s", 0), and the
+outline pixels ("o1", 0) / ("o2", 0) (the silhouette the game shows when a unit is behind a building; Sprite
+Studio's scriptorium/ui/spritecodec.js writes them the same way, tools/test_spritecodec.js compares both).
 """
 import struct
 
@@ -56,6 +59,13 @@ def _encode_row(row):
                 k = min(n - i, 255)
                 b += bytes([k << 4 | op]) if k < 16 else bytes([op, k])
                 if kind == "p": b += bytes(p[1] for p in pxs[i:i + k])
+                i += k
+        elif kind in ("o1", "o2"):
+            one, many = (0x4E, 0x5E) if kind == "o1" else (0x6E, 0x7E)
+            i = 0
+            while i < n:
+                k = min(n - i, 255)
+                b += bytes([one]) if k == 1 else bytes([many, k])
                 i += k
     b.append(0x0F)
     return left, right, bytes(b)
@@ -116,6 +126,12 @@ def decode(data):
                     elif lo == 7: row += [("c", data[p])] * k; p += 1
                     elif lo == 0x0A: row += [("p", data[p])] * k; p += 1
                     else: row += [("s", 0)] * k
+                elif c in (0x4E, 0x6E):
+                    row.append(("o1" if c == 0x4E else "o2", 0))
+                elif c in (0x5E, 0x7E):
+                    row += [("o1" if c == 0x5E else "o2", 0)] * data[p]; p += 1
+                elif lo == 0x0E and c < 0x40:
+                    pass   # drawing hints, no pixels
                 elif lo == 0x0E:
                     raise ValueError("extended command 0x%02x not supported" % c)
                 else:

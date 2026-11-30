@@ -5,6 +5,7 @@
 // Addresses: AoK HD.exe 5.8, see re/FINDINGS.md ("Mods screen v2") & ui_mods.c.
 #include "wololoader.h"
 #include "hubcore.h"
+#include "uilook.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,7 +40,7 @@
 #define EV_LEFT_CLICK             3
 #define REF_W                     1366
 #define REF_H                     768
-#define HUB_PAGE_SIZE             8
+#define HUB_PAGE_SIZE             7
 #define LIST_X                    225
 #define LIST_W                    340
 #define LIST_Y                    85
@@ -116,38 +117,6 @@ static Tick_t  g_orig_tick;
 static Event_t g_orig_event;
 
 // Controls
-static void *g_row_btns[HUB_PAGE_SIZE];
-static void *g_row_icons[HUB_PAGE_SIZE];
-static void *g_row_badge_on[HUB_PAGE_SIZE];
-static void *g_row_badge_off[HUB_PAGE_SIZE];
-static void *g_detail_icon;
-
-static void *g_btn_prev;
-static void *g_btn_next;
-static void *g_lbl_page;
-
-static void *g_lbl_name;
-static void *g_lbl_ver_author;
-static void *g_lbl_mod_status;
-static void *g_lbl_size;
-static void *g_lbl_tags;
-static void *g_lbl_deps;
-static void *g_lbl_desc;
-
-static void *g_lbl_bottom_count;
-static void *g_lbl_status;
-
-static void *g_btn_action;      // Install / Update / Installed
-static void *g_btn_uninstall;
-static void *g_btn_scriptorium; // Optional trivial shortcut if Scriptorium.exe exists
-static void *g_btn_refresh;
-static void *g_btn_back;
-
-static void *g_icon_action;
-static void *g_icon_uninstall;
-static void *g_icon_scriptorium;
-static void *g_icon_back;
-
 // UI state (main thread only)
 static WlJsonVal *g_index_root;
 static char       g_index_url[HUB_PATH_CAP];
@@ -158,17 +127,10 @@ static int        g_selected = -1;
 static char       g_default_icon[MAX_PATH];
 
 // Static text buffers outliving calls
-static char g_row_texts[HUB_PAGE_SIZE][192];
-static char g_page_text[32];
-static char g_detail_name[256];
-static char g_detail_ver_author[256];
-static char g_detail_mod_status[128];
-static char g_detail_size[128];
-static char g_detail_tags[320];
-static char g_detail_deps[320];
-static char g_detail_desc[1152];
-static char g_bottom_count[128];
-static char g_status_wrapped[600];
+static void set_status_text(const char *msg);
+static void refresh_list_ui(void);
+static void update_buttons_state(void);
+static char g_status_now[512];
 
 // Shared worker -> UI state
 static CRITICAL_SECTION g_cs;
@@ -234,71 +196,6 @@ static void sanitize_text(char *out, size_t cap, const char *in) {
     out[o] = '\0';
 }
 
-static void wrap_text(char *out, size_t cap, const char *in, int width) {
-    size_t o = 0;
-    int col = 0;
-    while (*in && o + 2 < cap) {
-        const char *w = in;
-        while (*w == ' ') w++;
-        const char *e = w;
-        while (*e && *e != ' ' && *e != '\n') e++;
-        int len = (int)(e - w);
-        if (col > 0 && col + 1 + len > width) { out[o++] = '\n'; col = 0; }
-        else if (col > 0) { out[o++] = ' '; col++; }
-        for (const char *c = w; c < e && o + 2 < cap; c++) { out[o++] = *c; col++; }
-        in = e;
-        if (*in == '\n') { out[o++] = '\n'; col = 0; in++; }
-    }
-    out[o] = '\0';
-}
-
-static void *add_label(void *s, const char *text, int x, int y, int w, int h,
-                       int font, int halign, int valign, int wrap) {
-    DWORD pair[2] = { ((DWORD *)ADDR_STYLE_PAIR)[0], ((DWORD *)ADDR_STYLE_PAIR)[1] };
-    DWORD pair2[2] = { pair[0], pair[1] };
-    ((SetTextStyle_t)ADDR_SET_TEXT_STYLE)(s, pair, pair2);
-    ((SetTextFlag_t)ADDR_SET_TEXT_FLAG)(s, 0);
-    void *label = NULL;
-    ((AddLabel_t)ADDR_ADD_LABEL)(s, s, &label, text ? text : "", x, y, w, h, font, halign, valign, wrap);
-    if (label) ((ApplyStyle_t)ADDR_APPLY_STYLE)(s, label);
-    return label;
-}
-
-static void panel_set_text(void *panel, const char *text) {
-    if (!panel) return;
-    void **vtbl = *(void ***)panel;
-    ((TextPanelSetText_t)vtbl[54])(panel, text ? text : "", 0, 0, 0);
-}
-
-static void panel_set_visible(void *panel, int visible) {
-    if (!panel) return;
-    void **vtbl = *(void ***)panel;
-    ((PanelSetVisible_t)vtbl[4])(panel, visible ? 1 : 0);
-}
-
-static void button_set_checked(void *btn, char checked) {
-    if (btn) ((ButtonSetChecked_t)ADDR_BUTTON_SET_CHECKED)(btn, checked);
-}
-
-static void button_set_enabled(void *btn, int enabled) {
-    if (!btn) return;
-    void *fn = (*(void ***)btn)[7];
-    if (fn == (void *)ADDR_BUTTON_SET_ENABLED) {
-        ((ButtonSetEnabled_t)fn)(btn, enabled ? 1 : 0);
-    }
-}
-
-static void button_set_text(void *btn, const char *text) {
-    if (btn) ((ButtonSetText_t)ADDR_BUTTON_SET_TEXT)(btn, 0, text ? text : "");
-}
-
-static void set_status_text(const char *msg) {
-    char clean[512];
-    sanitize_text(clean, sizeof(clean), msg);
-    wrap_text(g_status_wrapped, sizeof(g_status_wrapped), clean, STATUS_CHARS);
-    panel_set_text(g_lbl_status, g_status_wrapped);
-}
-
 static void *load_png(const char *path) {
     void *chain = *(void **)ADDR_LOADER_CHAIN;
     if (!chain || !path || !path[0]) return NULL;
@@ -311,21 +208,6 @@ static void drawable_set_fit(void *drawable) {
     if (!drawable) return;
     int mode3[3] = { 1, 1, 1 };
     ((DrawableSetFit_t)(*(void ***)drawable)[3])(drawable, mode3);
-}
-
-static void *create_drawable_slot(void *s, const char *path, int x, int y, int w, int h) {
-    void *d = (path && path[0]) ? load_png(path) : NULL;
-    if (d) drawable_set_fit(d);
-
-    int in_rect[4] = { x, y, w, h };
-    int out_rect[4] = { 0, 0, 0, 0 };
-    ((ScaleRect_t)ADDR_SCALE_RECT)(s, out_rect, in_rect);
-
-    void *panel = ((New_t)ADDR_GAME_NEW)(DRAWABLE_PANEL_SIZE);
-    if (!panel) return NULL;
-    memset(panel, 0, DRAWABLE_PANEL_SIZE);
-    ((DrawablePanelCtor_t)ADDR_DRAWABLE_PANEL_CTOR)(panel, s, out_rect, d);
-    return panel;
 }
 
 // Swap [panel+0x130] (DrawablePanel::m_drawable) in-place so z-order under
@@ -347,25 +229,6 @@ static void update_drawable_slot(void *panel, const char *path) {
     }
     *(void **)((char *)panel + 0x130) = new_d;
     *(int *)((char *)panel + 0x28) = 1;
-}
-
-static void *ui_icon(void *s, const char *name, int x, int y, int w, int h) {
-    char path[MAX_PATH];
-    snprintf(path, sizeof path, "%s\\ui\\%s_%d.png", g_wl.root, name, w);
-    (void)h;
-    void *d = load_png(path);
-    if (!d) return NULL;
-    drawable_set_fit(d);
-
-    int in_rect[4] = { x, y, w, h };
-    int out_rect[4] = { 0, 0, 0, 0 };
-    ((ScaleRect_t)ADDR_SCALE_RECT)(s, out_rect, in_rect);
-
-    void *panel = ((New_t)ADDR_GAME_NEW)(DRAWABLE_PANEL_SIZE);
-    if (!panel) return NULL;
-    memset(panel, 0, DRAWABLE_PANEL_SIZE);
-    ((DrawablePanelCtor_t)ADDR_DRAWABLE_PANEL_CTOR)(panel, s, out_rect, d);
-    return panel;
 }
 
 // Same deferred deletion helper used by ui_mods.c (verified 0x4382e0 / 0x9d7e18).
@@ -408,213 +271,6 @@ static void format_size(int64_t bytes, char *out, size_t cap) {
     } else {
         snprintf(out, cap, "%lld B", (long long)bytes);
     }
-}
-
-static void format_row_label(int idx, char *out, size_t cap) {
-    const HubUiMod *m = &g_mods[idx];
-    const char *prefix = (idx == g_selected) ? "> " : "  ";
-    const char *badge = m->update_available ? " [Update]"
-                      : (m->installed ? " [Installed]" : "");
-    char name_part[48];
-    snprintf(name_part, sizeof(name_part), "%s", m->name);
-    if (strlen(name_part) > 22) {
-        name_part[19] = '.'; name_part[20] = '.'; name_part[21] = '.'; name_part[22] = '\0';
-    }
-    if (m->author[0]) {
-        char auth_part[24];
-        snprintf(auth_part, sizeof(auth_part), "%s", m->author);
-        if (strlen(auth_part) > 12) {
-            auth_part[9] = '.'; auth_part[10] = '.'; auth_part[11] = '.'; auth_part[12] = '\0';
-        }
-        snprintf(out, cap, "%s%s v%s - %s%s", prefix, name_part, m->version, auth_part, badge);
-    } else {
-        snprintf(out, cap, "%s%s v%s%s", prefix, name_part, m->version, badge);
-    }
-}
-
-static void update_buttons_state(void) {
-    EnterCriticalSection(&g_cs);
-    int busy = g_async.busy;
-    LeaveCriticalSection(&g_cs);
-
-    int total_pages = g_mod_count > 0 ? (g_mod_count + HUB_PAGE_SIZE - 1) / HUB_PAGE_SIZE : 1;
-    button_set_enabled(g_btn_prev, !busy && g_page > 0);
-    button_set_enabled(g_btn_next, !busy && g_page + 1 < total_pages);
-    button_set_enabled(g_btn_refresh, !busy);
-    button_set_enabled(g_btn_back, busy != HUB_BUSY_INSTALL && busy != HUB_BUSY_UNINSTALL);
-
-    if (g_readonly) {
-        panel_set_visible(g_btn_action, 0);
-        panel_set_visible(g_btn_uninstall, 0);
-        if (g_btn_scriptorium) panel_set_visible(g_btn_scriptorium, 0);
-        panel_set_visible(g_icon_action, 0);
-        panel_set_visible(g_icon_uninstall, 0);
-        if (g_icon_scriptorium) panel_set_visible(g_icon_scriptorium, 0);
-        return;
-    }
-
-    panel_set_visible(g_btn_action, 1);
-    panel_set_visible(g_btn_uninstall, 1);
-    if (g_btn_scriptorium) panel_set_visible(g_btn_scriptorium, 1);
-    panel_set_visible(g_icon_action, 1);
-    panel_set_visible(g_icon_uninstall, 1);
-    if (g_icon_scriptorium) panel_set_visible(g_icon_scriptorium, 1);
-
-    if (g_selected < 0 || g_selected >= g_mod_count || busy) {
-        button_set_text(g_btn_action, "Install");
-        button_set_enabled(g_btn_action, 0);
-        button_set_enabled(g_btn_uninstall, 0);
-        return;
-    }
-
-    const HubUiMod *m = &g_mods[g_selected];
-    // A newer version of a mod that came with the setup (no .hub.json) can be updated too:
-    // op_worker_proc moves the local copy to wololoader\trash first.
-    if (m->installed && !m->hub_managed && !m->update_available) {
-        button_set_text(g_btn_action, "Local Mod");
-        button_set_enabled(g_btn_action, 0);
-        button_set_enabled(g_btn_uninstall, 0);
-    } else if (m->update_available) {
-        button_set_text(g_btn_action, m->compatible ? "Update" : "Incompatible");
-        button_set_enabled(g_btn_action, m->compatible);
-        button_set_enabled(g_btn_uninstall, m->hub_managed);
-    } else if (m->installed) {
-        button_set_text(g_btn_action, "Installed");
-        button_set_enabled(g_btn_action, 0);
-        button_set_enabled(g_btn_uninstall, m->hub_managed);
-    } else {
-        button_set_text(g_btn_action, m->compatible ? "Install" : "Incompatible");
-        button_set_enabled(g_btn_action, m->compatible);
-        button_set_enabled(g_btn_uninstall, 0);
-    }
-}
-
-static void update_details_ui(void) {
-    if (g_selected < 0 || g_selected >= g_mod_count) {
-        snprintf(g_detail_name, sizeof(g_detail_name), g_mod_count == 0 ? "No hub mods loaded" : "Select a mod");
-        g_detail_ver_author[0] = '\0';
-        g_detail_mod_status[0] = '\0';
-        g_detail_size[0] = '\0';
-        g_detail_tags[0] = '\0';
-        g_detail_deps[0] = '\0';
-        snprintf(g_detail_desc, sizeof(g_detail_desc),
-                 "Use Refresh to fetch the latest Mod Hub index.");
-        update_drawable_slot(g_detail_icon, g_default_icon);
-    } else {
-        const HubUiMod *m = &g_mods[g_selected];
-        snprintf(g_detail_name, sizeof(g_detail_name), "%s", m->name);
-        if (m->author[0]) {
-            snprintf(g_detail_ver_author, sizeof(g_detail_ver_author),
-                     "Version %s  -  by %s", m->version, m->author);
-        } else {
-            snprintf(g_detail_ver_author, sizeof(g_detail_ver_author), "Version %s", m->version);
-        }
-
-        if (m->installed && !m->hub_managed && m->update_available) {
-            snprintf(g_detail_mod_status, sizeof(g_detail_mod_status),
-                     "Status: Update available (local v%s; Update keeps a copy in wololoader\\trash)", m->installed_version);
-        } else if (m->installed && !m->hub_managed) {
-            snprintf(g_detail_mod_status, sizeof(g_detail_mod_status),
-                     "Status: Local mod (not managed by Hub)");
-        } else if (m->update_available) {
-            snprintf(g_detail_mod_status, sizeof(g_detail_mod_status),
-                     "Status: Update available (installed: v%s)", m->installed_version);
-        } else if (m->installed) {
-            snprintf(g_detail_mod_status, sizeof(g_detail_mod_status),
-                     "Status: Installed (%s)", m->installed_enabled ? "enabled" : "disabled");
-        } else if (!m->compatible) {
-            snprintf(g_detail_mod_status, sizeof(g_detail_mod_status),
-                     "Status: Requires Wololoader %s", m->req_wl);
-        } else {
-            snprintf(g_detail_mod_status, sizeof(g_detail_mod_status), "Status: Available to install");
-        }
-
-        char szbuf[32];
-        format_size(m->size_bytes, szbuf, sizeof(szbuf));
-        snprintf(g_detail_size, sizeof(g_detail_size), "Size: %s", szbuf);
-        snprintf(g_detail_tags, sizeof(g_detail_tags), "Tags: %s", m->tags[0] ? m->tags : "none");
-        snprintf(g_detail_deps, sizeof(g_detail_deps), "Dependencies: %s", m->depends[0] ? m->depends : "none");
-
-        if (m->description[0]) {
-            wrap_text(g_detail_desc, sizeof(g_detail_desc), m->description, DESC_CHARS);
-        } else {
-            snprintf(g_detail_desc, sizeof(g_detail_desc), "No description.");
-        }
-
-        char icon_file[MAX_PATH];
-        hub_icon_cache_path(m->id, icon_file, sizeof(icon_file));
-        if (hub_file_exists(icon_file)) {
-            char key[160];
-            snprintf(key, sizeof(key), "hub_%s", m->id);
-            update_drawable_slot(g_detail_icon, wl_icon_scaled(icon_file, key, 96));
-        } else {
-            update_drawable_slot(g_detail_icon, wl_icon_scaled(g_default_icon, "default", 96));
-        }
-    }
-
-    panel_set_text(g_lbl_name, g_detail_name);
-    panel_set_text(g_lbl_ver_author, g_detail_ver_author);
-    panel_set_text(g_lbl_mod_status, g_detail_mod_status);
-    panel_set_text(g_lbl_size, g_detail_size);
-    panel_set_text(g_lbl_tags, g_detail_tags);
-    panel_set_text(g_lbl_deps, g_detail_deps);
-    panel_set_text(g_lbl_desc, g_detail_desc);
-    update_buttons_state();
-}
-
-static void refresh_list_ui(void) {
-    int total_pages = g_mod_count > 0 ? (g_mod_count + HUB_PAGE_SIZE - 1) / HUB_PAGE_SIZE : 1;
-    if (g_page >= total_pages) g_page = total_pages - 1;
-    if (g_page < 0) g_page = 0;
-
-    snprintf(g_page_text, sizeof(g_page_text), "Page %d / %d", g_page + 1, total_pages);
-    panel_set_text(g_lbl_page, g_page_text);
-
-    snprintf(g_bottom_count, sizeof(g_bottom_count),
-             "Wololoader v%s  -  %d hub mod%s",
-             WOLOLOADER_VERSION, g_mod_count, g_mod_count == 1 ? "" : "s");
-    panel_set_text(g_lbl_bottom_count, g_bottom_count);
-
-    int start = g_page * HUB_PAGE_SIZE;
-    for (int r = 0; r < HUB_PAGE_SIZE; r++) {
-        int idx = start + r;
-        if (idx < g_mod_count) {
-            const HubUiMod *m = &g_mods[idx];
-            format_row_label(idx, g_row_texts[r], sizeof(g_row_texts[r]));
-            button_set_text(g_row_btns[r], g_row_texts[r]);
-            button_set_checked(g_row_btns[r], idx == g_selected ? 1 : 0);
-            panel_set_visible(g_row_btns[r], 1);
-            panel_set_visible(g_row_icons[r], 1);
-
-            char icon_file[MAX_PATH];
-            hub_icon_cache_path(m->id, icon_file, sizeof(icon_file));
-            if (hub_file_exists(icon_file)) {
-                char key[160];
-                snprintf(key, sizeof(key), "hub_%s", m->id);
-                update_drawable_slot(g_row_icons[r], wl_icon_scaled(icon_file, key, 40));
-            } else {
-                update_drawable_slot(g_row_icons[r], wl_icon_scaled(g_default_icon, "default", 40));
-            }
-
-            if (m->update_available) {
-                panel_set_visible(g_row_badge_on[r], 0);
-                panel_set_visible(g_row_badge_off[r], 1);
-            } else if (m->installed) {
-                panel_set_visible(g_row_badge_on[r], 1);
-                panel_set_visible(g_row_badge_off[r], 0);
-            } else {
-                panel_set_visible(g_row_badge_on[r], 0);
-                panel_set_visible(g_row_badge_off[r], 0);
-            }
-        } else {
-            panel_set_visible(g_row_btns[r], 0);
-            panel_set_visible(g_row_icons[r], 0);
-            panel_set_visible(g_row_badge_on[r], 0);
-            panel_set_visible(g_row_badge_off[r], 0);
-        }
-    }
-
-    update_details_ui();
 }
 
 // ---- Worker threads -------------------------------------------------------
@@ -989,9 +645,17 @@ static void apply_new_index(WlJsonVal *root, const char *url) {
 
 // ---- ScreenPanel callbacks ------------------------------------------------
 
+static void do_hub_click(int id);
+static void hub_rebuild(void);
+static volatile LONG g_pending_click;
+static int g_need_rebuild;
+
 static void __fastcall on_tick(void *self, void *edx) {
     (void)edx;
     g_orig_tick(self);
+    if (self != g_hub_screen) return;
+    LONG click = InterlockedExchange(&g_pending_click, 0);
+    if (click) { do_hub_click((int)click); if (self != g_hub_screen) return; }
 
     int status_dirty = 0;
     char status_buf[512] = "";
@@ -1061,80 +725,248 @@ static void __fastcall on_tick(void *self, void *edx) {
     if (icons_dirty) {
         refresh_list_ui();
     }
+    if (g_need_rebuild && self == g_hub_screen) hub_rebuild();
+}
+
+// ---- Look (0.7.5, same as the Mods screen: uilook.c pictures, clicks from the screen's
+// mouse handlers, acted on from the tick) -------------------------------------------------
+
+enum { HF_ALL, HF_INSTALLED, HF_UPDATES, HF_NEW, HF_COUNT };
+enum {
+    HW_TAB_MODS = 1, HW_TAB_CREATE,
+    HW_FILTER = 10,
+    HW_CARD = 20,
+    HW_PREV = 40, HW_NEXT,
+    HW_ACTION = 50, HW_UNINSTALL, HW_SCRIPTORIUM,
+    HW_REFRESH = 60, HW_BACK,
+};
+#define COL_L    250
+#define COL_R    670
+#define COL_R_W  450
+#define CARDS_Y  128
+#define CARD_STEP 58
+#define ACT_Y    548
+#define FOOT_Y   652
+
+static int g_filter = HF_ALL;
+static int g_view[512];
+static int g_view_count;
+static void *g_status_panel;
+static volatile LONG g_pending_click;
+typedef int (__thiscall *MouseDown_t)(void *self, int btn, int x, int y, int a, int b);
+typedef int (__thiscall *MouseMove_t)(void *self, int x, int y, int a, int b);
+static MouseDown_t g_orig_mouse_down;
+static MouseMove_t g_orig_mouse_move;
+#define VT_MOUSE_DOWN  27
+#define VT_MOUSE_MOVE  28
+
+static void *create_hub_screen(void);
+
+// Status line: one picture panel at the bottom of the parchment, its drawable swapped in place.
+static void set_status_text(const char *msg) {
+    char clean[512];
+    sanitize_text(clean, sizeof(clean), msg);
+    snprintf(g_status_now, sizeof g_status_now, "%s", clean);
+    if (g_status_panel)
+        update_drawable_slot(g_status_panel, ul_text(UA_ITALIC, 15, UL_INK_GOLD, 870, 22, UA_ELLIPSIS, g_status_now[0] ? g_status_now : " "));
+}
+
+static int hub_busy(void) {
+    EnterCriticalSection(&g_cs);
+    int b = g_async.busy;
+    LeaveCriticalSection(&g_cs);
+    return b;
+}
+
+static void build_hub_view(void) {
+    g_view_count = 0;
+    for (int i = 0; i < g_mod_count && g_view_count < (int)(sizeof g_view / sizeof g_view[0]); i++) {
+        const HubUiMod *m = &g_mods[i];
+        int pass = g_filter == HF_ALL || (g_filter == HF_INSTALLED && m->installed) ||
+                   (g_filter == HF_UPDATES && m->update_available) || (g_filter == HF_NEW && !m->installed);
+        if (pass) g_view[g_view_count++] = i;
+    }
+    int pages = g_view_count > 0 ? (g_view_count + HUB_PAGE_SIZE - 1) / HUB_PAGE_SIZE : 1;
+    if (g_page >= pages) g_page = pages - 1;
+    if (g_page < 0) g_page = 0;
+    int start = g_page * HUB_PAGE_SIZE, end = start + HUB_PAGE_SIZE;
+    if (end > g_view_count) end = g_view_count;
+    int found = 0;
+    for (int v = start; v < end; v++) if (g_view[v] == g_selected) found = 1;
+    if (!found) g_selected = start < end ? g_view[start] : -1;
+}
+
+// The screen is rebuilt from the current state (same as the Mods screen); asked for from
+// anywhere, done at the end of the tick.
+static void refresh_list_ui(void) { g_need_rebuild = 1; }
+static void update_buttons_state(void) { g_need_rebuild = 1; }
+
+static void hub_rebuild(void) {
+    g_need_rebuild = 0;
+    void *old = g_hub_screen;
+    g_hub_screen = create_hub_screen();
+    if (g_hub_screen) ((SetCurrent_t)ADDR_SET_CURRENT)(*(void **)ADDR_SCREEN_MGR, g_hub_screen);
+    if (old) defer_delete_screen(old);
+}
+
+static void *hub_icon(void *s, const HubUiMod *m, int x, int y, int size) {
+    char icon_file[MAX_PATH];
+    hub_icon_cache_path(m->id, icon_file, sizeof(icon_file));
+    const char *path;
+    if (hub_file_exists(icon_file)) {
+        char key[160];
+        snprintf(key, sizeof(key), "hub_%s", m->id);
+        path = wl_icon_scaled(icon_file, key, (int)(size * ua_scale() + 0.5f));
+    } else {
+        path = ul_shield(m->id, m->name, size);
+    }
+    return path ? ua_panel(s, path, x, y, size, size, NULL) : NULL;
+}
+
+static void hub_tagline(const HubUiMod *m, char *out, size_t cap) {
+    char first[64] = "";
+    size_t n = 0;
+    while (m->tags[n] && m->tags[n] != ',' && n + 1 < sizeof first) { first[n] = m->tags[n]; n++; }
+    first[n] = 0;
+    if (first[0]) first[0] = (char)((first[0] >= 'a' && first[0] <= 'z') ? first[0] - 32 : first[0]);
+    if (first[0] && m->author[0]) snprintf(out, cap, "%s " UL_DOT " by %s", first, m->author);
+    else if (m->author[0]) snprintf(out, cap, "by %s", m->author);
+    else snprintf(out, cap, "%s", first);
+}
+
+static void do_hub_click(int id) {
+    int busy = hub_busy();
+    if (id == HW_BACK || id == HW_TAB_MODS) {
+        EnterCriticalSection(&g_cs);
+        if (g_async.busy == HUB_BUSY_INDEX) { g_index_gen++; g_async.busy = HUB_IDLE; }
+        LeaveCriticalSection(&g_cs);
+        if (busy == HUB_BUSY_INSTALL || busy == HUB_BUSY_UNINSTALL) {
+            set_status_text("Please wait until the download has finished.");
+            return;
+        }
+        wl_log("hub: closing (mods_dirty=%d)", g_mods_dirty);
+        void *old = g_hub_screen;
+        g_hub_screen = NULL;
+        g_status_panel = NULL;
+        wl_mods_return_from_hub(g_mods_dirty);
+        if (old) defer_delete_screen(old);
+        return;
+    }
+    if (id == HW_REFRESH) { if (!busy) start_index_fetch(1); return; }
+    if (id >= HW_FILTER && id < HW_FILTER + HF_COUNT) {
+        if (g_filter != id - HW_FILTER) { g_filter = id - HW_FILTER; g_page = 0; g_selected = -1; hub_rebuild(); }
+        return;
+    }
+    if (id == HW_PREV || id == HW_NEXT) {
+        int pages = g_view_count > 0 ? (g_view_count + HUB_PAGE_SIZE - 1) / HUB_PAGE_SIZE : 1;
+        int np = g_page + (id == HW_NEXT ? 1 : -1);
+        if (np >= 0 && np < pages) { g_page = np; g_selected = -1; hub_rebuild(); }
+        return;
+    }
+    if (id >= HW_CARD && id < HW_CARD + HUB_PAGE_SIZE) {
+        int v = g_page * HUB_PAGE_SIZE + (id - HW_CARD);
+        if (v < g_view_count && g_view[v] != g_selected) { g_selected = g_view[v]; hub_rebuild(); }
+        return;
+    }
+    if (g_readonly) return;
+    if (id == HW_TAB_CREATE) {
+        set_status_text(wl_launch_scriptorium() ? "Scriptorium opened." : "Scriptorium.exe not found.");
+        return;
+    }
+    if (id == HW_SCRIPTORIUM) {
+        set_status_text(wl_launch_scriptorium_args("--hub") ? "Mod Hub opened in Scriptorium." : "Scriptorium.exe not found.");
+        return;
+    }
+    if (busy) return;
+    if (id == HW_ACTION) { start_install_or_uninstall(0); hub_rebuild(); return; }
+    if (id == HW_UNINSTALL) { start_install_or_uninstall(1); hub_rebuild(); return; }
+}
+
+static int __fastcall on_mouse_down(void *self, void *edx, int btn, int x, int y, int a, int b) {
+    (void)edx;
+    if (btn == 1 && self == g_hub_screen) {
+        int id = ua_widget_at(self, x, y);
+        if (id) {
+            ul_snd_game(50301);
+            InterlockedExchange(&g_pending_click, id);
+            return 1;
+        }
+    }
+    return g_orig_mouse_down(self, btn, x, y, a, b);
+}
+
+static int __fastcall on_mouse_move(void *self, void *edx, int x, int y, int a, int b) {
+    (void)edx;
+    if (self == g_hub_screen && ua_widgets_hover(self, x, y)) ul_snd_game(50338);
+    return g_orig_mouse_move(self, x, y, a, b);
 }
 
 static int __fastcall on_event(void *self, void *edx, void *panel, int code, int a, int b) {
     (void)edx;
-    if (code == EV_LEFT_CLICK && panel) {
-        if (panel == g_btn_back) {
-            EnterCriticalSection(&g_cs);
-            int busy = g_async.busy;
-            if (busy == HUB_BUSY_INDEX) {
-                g_index_gen++;
-                g_async.busy = HUB_IDLE;
-            }
-            LeaveCriticalSection(&g_cs);
-            if (busy == HUB_BUSY_INSTALL || busy == HUB_BUSY_UNINSTALL) {
-                return 1;
-            }
-            wl_log("hub: closing (mods_dirty=%d)", g_mods_dirty);
-            void *old = g_hub_screen;
-            g_hub_screen = NULL;
-            wl_mods_return_from_hub(g_mods_dirty);
-            if (old) defer_delete_screen(old);
-            return 1;
-        }
-        if (panel == g_btn_refresh) {
-            start_index_fetch(1);
-            return 1;
-        }
-        if (panel == g_btn_prev) {
-            if (g_page > 0) {
-                g_page--;
-                g_selected = g_page * HUB_PAGE_SIZE;
-                refresh_list_ui();
-            }
-            return 1;
-        }
-        if (panel == g_btn_next) {
-            int total_pages = g_mod_count > 0 ? (g_mod_count + HUB_PAGE_SIZE - 1) / HUB_PAGE_SIZE : 1;
-            if (g_page + 1 < total_pages) {
-                g_page++;
-                g_selected = g_page * HUB_PAGE_SIZE;
-                refresh_list_ui();
-            }
-            return 1;
-        }
-        if (panel == g_btn_scriptorium && g_btn_scriptorium && !g_readonly) {
-            set_status_text(wl_launch_scriptorium_args("--hub")
-                            ? "Mod Hub opened in Scriptorium."
-                            : "Scriptorium.exe not found.");
-            return 1;
-        }
-        if (panel == g_btn_action && !g_readonly) {
-            start_install_or_uninstall(0);
-            return 1;
-        }
-        if (panel == g_btn_uninstall && !g_readonly) {
-            start_install_or_uninstall(1);
-            return 1;
-        }
-        for (int r = 0; r < HUB_PAGE_SIZE; r++) {
-            if (panel == g_row_btns[r]) {
-                int idx = g_page * HUB_PAGE_SIZE + r;
-                if (idx >= 0 && idx < g_mod_count) {
-                    g_selected = idx;
-                    refresh_list_ui();
-                }
-                return 1;
-            }
-        }
-    }
     return g_orig_event(self, panel, code, a, b);
 }
 
+static void build_hub_detail(void *s, int busy, int creator) {
+    if (g_selected < 0 || g_selected >= g_mod_count) {
+        ul_add_text(s, UA_TITLE, 24, UL_INK_TITLE, COL_R, 104, COL_R_W, 40, UA_ELLIPSIS,
+                    g_mod_count == 0 ? (busy == HUB_BUSY_INDEX ? "Loading the Mod Hub" : "No mods loaded") : "Pick a mod");
+        ul_add_text(s, UA_BODY, 17, UL_INK, COL_R, 150, COL_R_W, 120, UA_WRAP,
+                    g_mod_count == 0 ? "The list comes from the internet. If it does not load, press Refresh." : "");
+        return;
+    }
+    const HubUiMod *m = &g_mods[g_selected];
+    hub_icon(s, m, COL_R, 98, 96);
+    ul_add_text(s, UA_TITLE, 26, UL_INK_TITLE, COL_R + 110, 100, COL_R_W - 110, 40, UA_ELLIPSIS, m->name);
+    char meta[320], size[32];
+    format_size(m->size_bytes, size, sizeof size);
+    if (m->author[0]) snprintf(meta, sizeof meta, "Version %s  " UL_DOT "  by %s  " UL_DOT "  %s", m->version, m->author, size);
+    else snprintf(meta, sizeof meta, "Version %s  " UL_DOT "  %s", m->version, size);
+    ul_add_text(s, UA_ITALIC, 16, UL_INK_SOFT, COL_R + 110, 140, COL_R_W - 110, 24, UA_ELLIPSIS, meta);
+
+    char state[256];
+    DWORD sc = UL_INK_SOFT;
+    if (m->installed && m->update_available) { snprintf(state, sizeof state, "Update ready: you have %s", m->installed_version); sc = UA_RGB(176, 106, 18); }
+    else if (m->installed && !m->hub_managed) { snprintf(state, sizeof state, "Installed (your own copy, not from the Hub)"); sc = UL_INK_GREEN; }
+    else if (m->installed) { snprintf(state, sizeof state, "Installed  " UL_DOT "  %s", m->installed_enabled ? "on" : "off"); sc = UL_INK_GREEN; }
+    else if (!m->compatible) { snprintf(state, sizeof state, "Needs Wololoader %s", m->req_wl); sc = UL_INK_RED; }
+    else snprintf(state, sizeof state, "Not installed");
+    ul_add_text(s, UA_BODY_BOLD, 16, sc, COL_R + 110, 170, COL_R_W - 110, 24, UA_ELLIPSIS, state);
+    ua_panel(s, ul_line(COL_R_W), COL_R, 210, COL_R_W, 2, NULL);
+
+    // Tags as chips.
+    const char *chips[6];
+    char cbuf[6][64];
+    int nc = 0;
+    const char *t = m->tags;
+    while (*t && nc < 6) {
+        while (*t == ' ' || *t == ',') t++;
+        size_t n = 0;
+        while (t[n] && t[n] != ',' && n + 1 < sizeof cbuf[0]) n++;
+        if (!n) break;
+        memcpy(cbuf[nc], t, n);
+        cbuf[nc][n] = 0;
+        cbuf[nc][0] = (char)((cbuf[nc][0] >= 'a' && cbuf[nc][0] <= 'z') ? cbuf[nc][0] - 32 : cbuf[nc][0]);
+        chips[nc] = cbuf[nc];
+        nc++;
+        t += n;
+    }
+    if (nc) ua_panel(s, ul_chips(chips, nc, COL_R_W), COL_R, 220, COL_R_W, 26, NULL);
+    ul_add_text(s, UA_BODY, 17, UL_INK, COL_R, 256, COL_R_W, 160, UA_WRAP | UA_ELLIPSIS, m->description[0] ? m->description : "No description.");
+    if (m->depends[0]) {
+        char deps[400];
+        snprintf(deps, sizeof deps, "Needs these mods too: %s", m->depends);
+        ul_add_text(s, UA_ITALIC, 14, UL_INK_SOFT, COL_R, 470, COL_R_W, 40, UA_WRAP | UA_ELLIPSIS, deps);
+    }
+
+    if (g_readonly || busy == HUB_BUSY_INSTALL || busy == HUB_BUSY_UNINSTALL) return;
+    int x = COL_R;
+    if (m->update_available && m->compatible) { ul_add_button(s, HW_ACTION, "Update", x, ACT_Y, 130, 36, UL_GOLD); x += 140; }
+    else if (!m->installed && m->compatible) { ul_add_button(s, HW_ACTION, "Install", x, ACT_Y, 130, 36, UL_GREEN); x += 140; }
+    if (m->installed && m->hub_managed) { ul_add_button(s, HW_UNINSTALL, "Uninstall", x, ACT_Y, 130, 36, UL_RED); x += 140; }
+    if (creator) ul_add_button(s, HW_SCRIPTORIUM, "Scriptorium", x, ACT_Y, 140, 36, UL_BROWN);
+}
+
 static void *create_hub_screen(void) {
-    wl_log("hub: create screen");
     void *s = ((New_t)ADDR_GAME_NEW)(SCREENPANEL_SIZE);
     if (!s) return NULL;
     memset(s, 0, SCREENPANEL_SIZE);
@@ -1143,75 +975,102 @@ static void *create_hub_screen(void) {
     memcpy(g_vtable_block, (void *)(SCREENPANEL_VTBL - 4), sizeof g_vtable_block);
     g_orig_tick  = (Tick_t)g_vtable[VT_TICK];
     g_orig_event = (Event_t)g_vtable[VT_EVENT];
+    g_orig_mouse_down = (MouseDown_t)g_vtable[VT_MOUSE_DOWN];
+    g_orig_mouse_move = (MouseMove_t)g_vtable[VT_MOUSE_MOVE];
     g_vtable[VT_TICK]  = (void *)on_tick;
     g_vtable[VT_EVENT] = (void *)on_event;
+    g_vtable[VT_MOUSE_DOWN] = (void *)on_mouse_down;
+    g_vtable[VT_MOUSE_MOVE] = (void *)on_mouse_move;
     *(void **)s = g_vtable;
 
     ((SetBg_t)ADDR_SET_BACKGROUND)(s, "scr2p", 0xc3a4, 0);
     int ref[2] = { REF_W, REF_H };
     ((SetRef_t)ADDR_SET_REF_SIZE)(s, ref);
+    int cur_w = *(int *)((BYTE *)s + 0xc0);
+    ua_set_scale(cur_w > 0 ? cur_w / (float)REF_W : 1.0f);
+    ua_widgets_reset(s);
+    InterlockedExchange(&g_pending_click, 0);
 
-    snprintf(g_default_icon, sizeof g_default_icon,
-             "%s\\resources\\_common\\textures\\ui\\tech-tree-icon.png",
-             g_wl.game_dir);
-
-    add_label(s, "Mod Hub", 0, 15, REF_W, 40, 1, 1, 1, 0);
-
-    AddButton_t button = (AddButton_t)ADDR_ADD_BUTTON;
-    g_btn_refresh = button(s, s, "Refresh", NULL, 990, 22, 150, 40, 0, 0, 0);
-
-    // Left list rows (8 per page) + paging controls
-    for (int r = 0; r < HUB_PAGE_SIZE; r++) {
-        int y = LIST_Y + r * 52;
-        g_row_icons[r] = create_drawable_slot(s, wl_icon_scaled(g_default_icon, "default", 40),
-                                              LIST_X, y + 2, 40, 40);
-        g_row_btns[r] = button(s, s, "", NULL, LIST_X + 48, y, LIST_W - 48, 44, 0, 0, 0);
-        g_row_badge_on[r]  = ui_icon(s, "badge_on", LIST_X + 24, y + 26, 18, 18);
-        g_row_badge_off[r] = ui_icon(s, "badge_off", LIST_X + 24, y + 26, 18, 18);
-        panel_set_visible(g_row_btns[r], 0);
-        panel_set_visible(g_row_icons[r], 0);
-        panel_set_visible(g_row_badge_on[r], 0);
-        panel_set_visible(g_row_badge_off[r], 0);
-    }
-
-    g_btn_prev = button(s, s, "< Prev", NULL, LIST_X, 515, 85, 34, 0, 0, 0);
-    g_lbl_page = add_label(s, "Page 1 / 1", LIST_X + 90, 515, 160, 34, 0xa, 1, 1, 0);
-    g_btn_next = button(s, s, "Next >", NULL, LIST_X + 255, 515, 85, 34, 0, 0, 0);
-
-    // Right detail area
-    g_detail_icon = create_drawable_slot(s, wl_icon_scaled(g_default_icon, "default", 96),
-                                         DET_X, LIST_Y, 96, 96);
-    g_lbl_name       = add_label(s, "", DET_X + 112, LIST_Y + 4, DET_W - 112, 40, 1, 0, 0, 0);
-    g_lbl_ver_author = add_label(s, "", DET_X + 112, LIST_Y + 50, DET_W - 112, 26, 0xa, 0, 0, 0);
-    g_lbl_mod_status = add_label(s, "", DET_X + 112, LIST_Y + 78, DET_W - 112, 24, 0xa, 0, 0, 0);
-    g_lbl_size       = add_label(s, "", DET_X, LIST_Y + 114, DET_W, 24, 0xa, 0, 0, 0);
-    g_lbl_tags       = add_label(s, "", DET_X, LIST_Y + 140, DET_W, 24, 0xa, 0, 0, 0);
-    g_lbl_deps       = add_label(s, "", DET_X, LIST_Y + 166, DET_W, 24, 0xa, 0, 0, 0);
-    g_lbl_desc       = add_label(s, "", DET_X, LIST_Y + 202, DET_W, 270, 0xa, 0, 0, 0);
-
-    // Bottom status + actions
-    snprintf(g_bottom_count, sizeof(g_bottom_count), "Wololoader v%s  -  Mod Hub", WOLOLOADER_VERSION);
-    g_lbl_bottom_count = add_label(s, g_bottom_count, LIST_X, BOTTOM_Y, LIST_W, 24, 0xa, 0, 1, 0);
-    g_lbl_status       = add_label(s, "Fetching Mod Hub index...", DET_X, BOTTOM_Y, DET_W, 44, 0xa, 0, 0, 0);
-
+    build_hub_view();
+    int busy = hub_busy();
     char sc_exe[MAX_PATH];
     snprintf(sc_exe, sizeof(sc_exe), "%s\\Scriptorium.exe", g_wl.root);
-    int has_creator = GetFileAttributesA(sc_exe) != INVALID_FILE_ATTRIBUTES;
+    int creator = GetFileAttributesA(sc_exe) != INVALID_FILE_ATTRIBUTES;
 
-    g_btn_action    = button(s, s, "Install", NULL, 225, 650, 230, 48, 0, 0, 0);
-    g_btn_uninstall = button(s, s, "Uninstall", NULL, 465, 656, 180, 40, 0, 0, 0);
-    if (has_creator) {
-        g_btn_scriptorium = button(s, s, "Open in Scriptorium", NULL, 655, 656, 225, 40, 0, 0, 0);
-    } else {
-        g_btn_scriptorium = NULL;
+    // ---- header ----
+    char base_icon[MAX_PATH];
+    snprintf(base_icon, sizeof base_icon, "%s\\mods\\WololoaderBase\\icon.png", g_wl.root);
+    if (GetFileAttributesA(base_icon) != INVALID_FILE_ATTRIBUTES)
+        ua_panel(s, wl_icon_scaled(base_icon, "WololoaderBase", (int)(50 * ua_scale() + 0.5f)), 262, 24, 50, 50, NULL);
+    ul_add_text(s, UA_TITLE, 32, UL_INK_TITLE, 322, 18, 360, 42, 0, "Mod Hub");
+    char sub[160];
+    if (g_mod_count) snprintf(sub, sizeof sub, "%d mods to download  " UL_DOT "  Wololoader %s", g_mod_count, WOLOLOADER_VERSION);
+    else snprintf(sub, sizeof sub, "Mods made by players  " UL_DOT "  Wololoader %s", WOLOLOADER_VERSION);
+    ul_add_text(s, UA_ITALIC, 16, UL_INK_SOFT, 324, 58, 400, 24, 0, sub);
+    ul_add_button(s, HW_TAB_MODS, "Installed", 750, 30, 118, 34, UL_BROWN);
+    ua_panel(s, ul_button("Mod Hub", 112, 34, UL_GOLD, 0), 876, 30, 112, 34, NULL);
+    if (creator && !g_readonly) ul_add_button(s, HW_TAB_CREATE, "Create", 996, 30, 104, 34, UL_BROWN);
+    ua_panel(s, ul_line(870), COL_L, 90, 870, 2, NULL);
+
+    // ---- left: filters, cards, pager ----
+    int counts[HF_COUNT] = { g_mod_count, 0, 0, 0 };
+    for (int i = 0; i < g_mod_count; i++) {
+        if (g_mods[i].installed) counts[HF_INSTALLED]++; else counts[HF_NEW]++;
+        if (g_mods[i].update_available) counts[HF_UPDATES]++;
     }
-    g_btn_back = button(s, s, "Back", NULL, 1040, 659, 100, 34, 0, 0, 0);
+    static const char *fname[HF_COUNT] = { "All", "Installed", "Updates", "New" };
+    int fx = COL_L;
+    for (int f = 0; f < HF_COUNT; f++) {
+        if (f == HF_UPDATES && !counts[f] && g_filter != f) continue;
+        char label[32];
+        snprintf(label, sizeof label, "%s %d", fname[f], counts[f]);
+        int w = ua_text_width(UA_BODY_BOLD, 17, label) + 8, pix[4];
+        void *n = ua_panel(s, ul_filter(label, g_filter == f, 0, w), fx, 98, w, 26, pix);
+        void *h = g_filter == f ? NULL : ua_panel(s, ul_filter(label, 0, 1, w), fx, 98, w, 26, NULL);
+        if (n) ua_widget_add(HW_FILTER + f, n, h, pix);
+        fx += w + 16;
+    }
+    for (int r = 0; r < HUB_PAGE_SIZE; r++) {
+        int v = g_page * HUB_PAGE_SIZE + r;
+        if (v >= g_view_count) break;
+        const HubUiMod *m = &g_mods[g_view[v]];
+        int y = CARDS_Y + r * CARD_STEP, pix[4], sel = g_view[v] == g_selected;
+        char tag[256];
+        hub_tagline(m, tag, sizeof tag);
+        const char *badge = m->update_available ? "UPDATE" : m->installed ? "INSTALLED" : !m->compatible ? "NEEDS UPDATE" : NULL;
+        DWORD bc = m->update_available ? UA_RGB(176, 106, 18) : m->installed ? UA_RGB(52, 110, 52) : UA_RGB(150, 40, 28);
+        void *n = ua_panel(s, ul_card(m->name, badge, bc, tag, !m->compatible, sel, 0), COL_L, y, UL_CARD_W, UL_CARD_H, pix);
+        void *h = sel ? NULL : ua_panel(s, ul_card(m->name, badge, bc, tag, !m->compatible, 0, 1), COL_L, y, UL_CARD_W, UL_CARD_H, NULL);
+        if (n) ua_widget_add(HW_CARD + r, n, h, pix);
+        hub_icon(s, m, COL_L + 8, y + 5, 42);
+        char ver[40];
+        snprintf(ver, sizeof ver, "v%s", m->version);
+        ul_add_text(s, UA_ITALIC, 14, UL_INK_GOLD, COL_L + UL_CARD_W - 62, y + 16, 52, 20, UA_RIGHT | UA_ELLIPSIS, ver);
+    }
+    if (g_view_count == 0 && g_mod_count > 0)
+        ul_add_text(s, UA_ITALIC, 17, UL_INK_SOFT, COL_L, CARDS_Y + 14, UL_CARD_W, 30, UA_CENTER,
+                    g_filter == HF_UPDATES ? "Every installed mod is up to date." : g_filter == HF_NEW ? "You have every mod." : "Nothing here yet.");
+    int pages = g_view_count > 0 ? (g_view_count + HUB_PAGE_SIZE - 1) / HUB_PAGE_SIZE : 1;
+    if (pages > 1) {
+        int cx = COL_L + UL_CARD_W / 2;
+        char pg[32];
+        snprintf(pg, sizeof pg, "Page %d of %d", g_page + 1, pages);
+        if (g_page > 0) ul_add_button(s, HW_PREV, "<", cx - 110, 542, 34, 30, UL_BROWN);
+        ul_add_text(s, UA_ITALIC, 16, UL_INK_SOFT, cx - 70, 545, 140, 24, UA_CENTER, pg);
+        if (g_page < pages - 1) ul_add_button(s, HW_NEXT, ">", cx + 76, 542, 34, 30, UL_BROWN);
+    }
 
-    g_icon_action      = ui_icon(s, "check", 237, 660, 28, 28);
-    g_icon_uninstall   = ui_icon(s, "cross", 473, 665, 22, 22);
-    g_icon_scriptorium = has_creator ? ui_icon(s, "quill", 663, 665, 22, 22) : NULL;
-    g_icon_back        = ui_icon(s, "back", 1048, 666, 20, 20);
+    // ---- right: detail ----
+    build_hub_detail(s, busy, creator);
 
+    // ---- status line (swapped in place by set_status_text) ----
+    g_status_panel = ua_panel(s, ul_text(UA_ITALIC, 15, UL_INK_GOLD, 870, 22, UA_ELLIPSIS, g_status_now[0] ? g_status_now : " "),
+                              COL_L, 594, 870, 22, NULL);
+
+    // ---- bottom bar ----
+    if (!busy) ul_add_button(s, HW_REFRESH, "Refresh", 874, FOOT_Y, 126, 40, UL_BROWN);
+    ul_add_button(s, HW_BACK, "Back", 1010, FOOT_Y, 130, 40, UL_GOLD);
+    wl_log("hub: screen %p (%d mods, filter %d, page %d, selected %d)", s, g_mod_count, g_filter, g_page, g_selected);
     return s;
 }
 
@@ -1220,14 +1079,9 @@ void wl_hub_open(void *return_screen, int readonly) {
     g_return_mods_screen = return_screen;
     g_readonly = readonly ? 1 : 0;
     g_mods_dirty = 0;
-
-    if (!g_hub_screen) {
-        g_hub_screen = create_hub_screen();
-    }
+    g_status_now[0] = 0;
+    hub_rebuild();
     if (!g_hub_screen) return;
-
-    ((SetCurrent_t)ADDR_SET_CURRENT)(*(void **)ADDR_SCREEN_MGR, g_hub_screen);
     wl_log("hub: screen opened (readonly=%d)", g_readonly);
-    refresh_list_ui();
     start_index_fetch(0);
 }

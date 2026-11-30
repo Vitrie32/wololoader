@@ -20,6 +20,7 @@
 //   our post-hook constructs custom GameMode objects into slots 12..12+N-1.
 #include "wololoader.h"
 #include "json.h"
+#include "modsettings.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,6 +56,17 @@ typedef struct {
     int *cap;
 } WlVecInt;
 
+// What a player keeps of the start the random map gives it (Town Center, villagers, scout), see
+// wl_gamemode_clear_enemy_start. kind: WL_START_DEFAULT keeps everything, NO_TC removes the Town
+// Center (and its annex parts), NOTHING removes every object, LIST removes objects of the unit ids.
+enum { WL_START_DEFAULT = 0, WL_START_NO_TC, WL_START_NOTHING, WL_START_LIST };
+#define WL_START_MAX_IDS 32
+typedef struct {
+    int   kind;
+    int   n;
+    short ids[WL_START_MAX_IDS];
+} WlStartRule;
+
 typedef struct {
     int  id;                // assigned engine mode ID (12..63)
     char mod[64];           // declaring mod folder ID
@@ -64,16 +76,25 @@ typedef struct {
     int  script_event;      // mod.json "script_event" flag
     int  one_team;          // mod.json "teams": "all" -> every player on one team (single player)
     int  enemy_player;      // mod.json "enemy_player": true -> an extra computer player on its own team
+    int  enemy_no_start;    // the enemy's start rule is set (mod.json "enemy_start"), see start_player/start_enemy
+    WlStartRule start_player; // mod.json "player_start": what every player keeps of the map start (see wl_gamemode_clear_enemy_start)
+    WlStartRule start_enemy;  // mod.json "enemy_start" (with "enemy_player"): the same for the mode's enemy
     int  reveal_map;        // mod.json "reveal_map": true -> settings+0x9c (mVisibility, autostart.c) = 2 All Visible at start
     int  default_visibility; // mod.json "default_visibility": "normal"/"explored"/"all" -> set when the mode is picked (-1 = none)
     int  player_count;      // mod.json "player_count": 2..8 -> force exact player count in SP lobby (0 = unchanged)
     int  no_auto_defeat;    // mod.json "no_auto_defeat": true -> ignore engine defeat check (Lua p:Defeat still works)
+    int  defeat_grace_ms;   // mod.json "defeat_grace" (seconds): the engine defeat check is ignored for this long after the start
     int  map_type;          // mod.json "map": {"base": ...}: built-in map forced at start (0 = none)
     char map_file[32];      // that map's script file name ("Arena.rms"), served from map_script
     char map_script[MAX_PATH]; // mod.json "map": {"script": ...}: the mod's .rms (full path)
     int  map_min_size;      // mod.json "map": {"min_size": ...}: smallest map size index (0 = Tiny .. 6), -1 = any
     int  map_lock;          // mod.json "map": {"lock": true} or "map_lock": true: hide map (and size if min_size set) in lobby
     char map_custom[64];    // that script's file name without ".rms": picked as a Custom map in the lobby
+    // mod.json "music": the mode's own music, played at the start of its matches (wl_gamemode_music_start)
+    int  music_n;
+    char music[12][160];    // track paths relative to the mod folder
+    int  music_shuffle;
+    char music_setting[48]; // the mod's bool setting that switches it off ("" = always on)
 } WlCustomMode;
 
 typedef char (__thiscall *SetupStart_t)(void *screen);
@@ -137,6 +158,34 @@ static int cmp_mod_ptr(const void *a, const void *b) {
     const WlMod *mb = *(const WlMod *const *)b;
     int r = _stricmp(ma->id, mb->id);
     return r ? r : strcmp(ma->id, mb->id);
+}
+
+// mod.json "player_start" / "enemy_start": true or "default" (keep the map start), false or
+// "nothing" (remove all of it), "no_town_center" (only the Town Center), or a list of unit ids
+// to remove ([83, 293, 448] = villagers and scout). Returns 1 when the rule removes anything.
+static int parse_start_rule(const WlJsonVal *v, WlStartRule *r, const char *mod, const char *key,
+                            const char *field) {
+    memset(r, 0, sizeof *r);
+    if (!v || v->type == WL_JSON_NULL) return 0;
+    if (v->type == WL_JSON_BOOL) {
+        r->kind = wl_json_is_true(v) ? WL_START_DEFAULT : WL_START_NOTHING;
+    } else if (v->type == WL_JSON_STRING) {
+        const char *s = wl_json_str(v, "");
+        if (!_stricmp(s, "default") || !_stricmp(s, "all")) r->kind = WL_START_DEFAULT;
+        else if (!_stricmp(s, "nothing") || !_stricmp(s, "none")) r->kind = WL_START_NOTHING;
+        else if (!_stricmp(s, "no_town_center")) r->kind = WL_START_NO_TC;
+        else wl_log("gamemodes: %s: '%s' \"%s\": unknown value '%s' (default, no_town_center, nothing "
+                    "or a list of unit ids), the map start is kept", mod, key, field, s);
+    } else if (v->type == WL_JSON_ARRAY) {
+        size_t n = wl_json_len(v);
+        for (size_t i = 0; i < n && r->n < WL_START_MAX_IDS; i++) {
+            const WlJsonVal *e = wl_json_at(v, i);
+            int id = e && e->type == WL_JSON_NUMBER ? (int)wl_json_num(e, -1) : -1;
+            if (id >= 0 && id < 32768) r->ids[r->n++] = (short)id;
+        }
+        r->kind = r->n ? WL_START_LIST : WL_START_DEFAULT;
+    }
+    return r->kind != WL_START_DEFAULT;
 }
 
 // Scan enabled mods in deterministic sorted mod-folder order, then declaration
@@ -204,14 +253,42 @@ static void scan_mod_game_modes(void) {
             const char *teams = wl_json_str(wl_json_get(item, "teams"), "");
             cm->one_team = teams && _stricmp(teams, "all") == 0;
             cm->enemy_player = wl_json_is_true(wl_json_get(item, "enemy_player"));
+            {   // "player_start": what every player keeps of its map start (default: everything);
+                // "enemy_start": the same for the enemy (false = nothing; left out = like the players)
+                parse_start_rule(wl_json_get(item, "player_start"), &cm->start_player, m->id, key, "player_start");
+                const WlJsonVal *es = wl_json_get(item, "enemy_start");
+                cm->enemy_no_start = cm->enemy_player && es &&
+                    parse_start_rule(es, &cm->start_enemy, m->id, key, "enemy_start");
+            }
             cm->reveal_map = wl_json_is_true(wl_json_get(item, "reveal_map"));
             {   // Reveal Map ids 0 Normal (fog of war), 1 Explored, 2 All Visible (autostart.c, 0x64d890..)
                 const char *dv = wl_json_str(wl_json_get(item, "default_visibility"), "");
                 cm->default_visibility = !_stricmp(dv, "normal") ? 0 : !_stricmp(dv, "explored") ? 1 : !_stricmp(dv, "all") ? 2 : -1;
             }
+            {   // "music": "a.mp3" | ["a.mp3", "b.mp3"] | { "tracks": ..., "shuffle": bool, "setting": "id" }
+                const WlJsonVal *mu = wl_json_get(item, "music");
+                const WlJsonVal *tr = mu;
+                if (mu && mu->type == WL_JSON_OBJECT) {
+                    tr = wl_json_get(mu, "tracks");
+                    cm->music_shuffle = wl_json_is_true(wl_json_get(mu, "shuffle"));
+                    snprintf(cm->music_setting, sizeof cm->music_setting, "%s", wl_json_str(wl_json_get(mu, "setting"), ""));
+                }
+                if (tr && tr->type == WL_JSON_STRING) {
+                    snprintf(cm->music[0], sizeof cm->music[0], "%s", tr->u.str);
+                    cm->music_n = 1;
+                } else if (tr && tr->type == WL_JSON_ARRAY) {
+                    for (size_t k = 0; k < wl_json_len(tr) && cm->music_n < 12; k++) {
+                        const char *t = wl_json_str(wl_json_at(tr, k), NULL);
+                        if (t && t[0] && !strstr(t, "..")) snprintf(cm->music[cm->music_n++], sizeof cm->music[0], "%s", t);
+                    }
+                }
+                if (cm->music_n) wl_log("gamemodes: '%s': %d music track(s)%s", key, cm->music_n, cm->music_shuffle ? ", shuffled" : "");
+            }
             int pc = (int)wl_json_num(wl_json_get(item, "player_count"), 0);
             cm->player_count = (pc >= 2 && pc <= 8) ? pc : 0;
             cm->no_auto_defeat = wl_json_is_true(wl_json_get(item, "no_auto_defeat"));
+            { int dg = (int)wl_json_num(wl_json_get(item, "defeat_grace"), 0);
+              cm->defeat_grace_ms = (dg > 0 && dg <= 120) ? dg * 1000 : 0; }
 
             // "map": {"base": "arena", "script": "maps/X.rms"}: the mode plays on its own random map.
             // A custom .rms cannot be picked by name yet (the settings field for it is not mapped,
@@ -885,6 +962,109 @@ int wl_gamemode_enemy_player(void) {
     return g_lobby_enemy_pid;
 }
 
+// ---- "player_start" / "enemy_start": the map start a mode keeps --------------------------------
+// The random map gives every player, the mode's enemy too, a Town Center, villagers and a scout.
+// A mode whose players or enemy must start without them (Last Stand's Horde, Clash of Empires'
+// attacker and defender) used to delete them from Lua at game start: the delete command makes
+// them die (collapsing Town Center, rubble, corpses), and in multiplayer the command runs a few
+// seconds late, so players watched it. Instead they are removed here, in the game start hook
+// (luagame.c, 0x62e790, before the game_start event and before the first frame), with the game's
+// own silent removal (wl_remove_object_now, vtable +0x74).
+// Multiplayer: no command is sent; every machine does this itself at the same point of the game
+// (world time 0, before the first world update), from the same map (the random map is generated
+// from the same seed on every machine) and the same enemy id (lobby settings), so every machine
+// removes the same objects. Recorded games replay it the same way. A loaded savegame (time > 0)
+// is left alone: its start was removed when that game began.
+// Object type = master int16 at +0x10 (master = [obj+0xc], gameapi.c unit_info).
+// Town Center: 109 (and the 71/141/142 age graphics) is built from annex objects 618, 619, 620,
+// the head 621 and 890 (dat: annexes / head_unit of unit 109, read with tools/datfile.py).
+static int is_town_center_part(int t) {
+    return t == 109 || t == 71 || t == 141 || t == 142 || t == 618 || t == 619 || t == 620 ||
+           t == 621 || t == 890;
+}
+
+static int start_rule_removes(const WlStartRule *r, int type) {
+    switch (r->kind) {
+    case WL_START_NOTHING: return 1;
+    case WL_START_NO_TC:   return is_town_center_part(type);
+    case WL_START_LIST:
+        for (int i = 0; i < r->n; i++) {
+            if (r->ids[i] == type) return 1;
+            if (is_town_center_part(r->ids[i]) && is_town_center_part(type)) return 1;  // the whole TC
+        }
+        return 0;
+    default: return 0;
+    }
+}
+
+// Start positions: the Town Center (type 109 and its age forms) each player had before
+// "player_start" removed it, so a mode can put its own start there (Game.StartPosition).
+// Position floats [obj+0x3c]/[obj+0x40] (gameapi.c). Same on every machine (same map, same rule).
+static float g_start_x[9], g_start_y[9];
+static int g_start_known[9];
+int wl_gamemode_start_pos(int pid, float *x, float *y) {
+    if (pid < 1 || pid > 8 || !g_start_known[pid]) return 0;
+    *x = g_start_x[pid]; *y = g_start_y[pid];
+    return 1;
+}
+
+static int clear_player_start(char *p, const WlStartRule *r, int pid) {
+    char *list = p ? *(char **)(p + 0x18) : NULL;   // player objects {?, objects @4, count @8} (gameapi.c)
+    if (!list) return 0;
+    void **objs = *(void ***)(list + 4);
+    int count = *(int *)(list + 8);
+    if (!objs || count <= 0 || count > 4096) return 0;
+    // Copy first: a removed building may unlink itself from the list (0x8bc370 -> 0x88cb80).
+    void **copy = (void **)malloc((size_t)count * sizeof *copy);
+    if (!copy) return 0;
+    memcpy(copy, objs, (size_t)count * sizeof *copy);
+    int removed = 0;
+    for (int i = count - 1; i >= 0; i--) {
+        char *o = (char *)copy[i];
+        if (!o || *(unsigned char *)(o + 0x4c) >= 7) continue;
+        char *m = *(char **)(o + 0xc);
+        int type = m ? *(short *)(m + 0x10) : -1;
+        if (!start_rule_removes(r, type)) continue;
+        if ((type == 109 || type == 71 || type == 141 || type == 142) && pid >= 1 && pid <= 8) {
+            g_start_x[pid] = *(float *)(o + 0x3c);
+            g_start_y[pid] = *(float *)(o + 0x40);
+            g_start_known[pid] = 1;
+        }
+        wl_remove_object_now(o);
+        removed++;
+    }
+    free(copy);
+    return removed;
+}
+
+// Name kept from 0.7.5's first version ("enemy_start" only); now applies "player_start" too.
+void wl_gamemode_clear_enemy_start(void) {
+    DWORD game = *(DWORD *)ADDR_GAME_PTR;
+    void *comm = game ? *(void **)((char *)game + 0x98) : NULL;
+    char *settings = comm ? *(char **)((char *)comm + 0xd54) : NULL;
+    const WlCustomMode *cm = mode_of_settings(settings);
+    memset(g_start_known, 0, sizeof g_start_known);   // a new match: no start positions yet
+    if (!cm || (!cm->enemy_no_start && cm->start_player.kind == WL_START_DEFAULT)) return;
+    char *w = game ? *(char **)((char *)game + 0xc8) : NULL;
+    if (!w) return;
+    DWORD now = *(DWORD *)(w + 0x178);              // world time in ms (gameapi.c ga_time)
+    int pid = cm->enemy_player ? wl_gamemode_enemy_player() : 0;
+    char *tab = *(char **)(w + 0x184), *end = *(char **)(w + 0x188);
+    int n = tab && end > tab ? (int)((end - tab) / 8) : 0;
+    if (now != 0) {
+        wl_log("gamemodes: '%s': map start kept (time %lu ms: a loaded game)", cm->key, (unsigned long)now);
+        return;
+    }
+    for (int id = 1; id < n && id <= 8; id++) {      // 0 = Gaia: never touched
+        const WlStartRule *r = (id == pid && cm->enemy_no_start) ? &cm->start_enemy : &cm->start_player;
+        if (r->kind == WL_START_DEFAULT) continue;
+        int removed = clear_player_start(*(char **)(tab + id * 8), r, id);
+        static const char *k_kind[] = { "default", "no_town_center", "nothing", "list" };
+        wl_log("gamemodes: '%s': player %d%s start '%s': %d map start object(s) removed",
+               cm->key, id, id == pid ? " (enemy)" : "", k_kind[r->kind], removed);
+    }
+}
+
 // A loaded savegame does not go through the lobby start (hook_setup_start), so the script tells
 // us again which player is the enemy (it keeps that in a saved resource). Only for the current
 // mode with "enemy_player", and only player ids 1..8.
@@ -906,14 +1086,41 @@ int wl_gamemode_set_enemy_player(int pid) {
 // Stolen 10 bytes: 55 8b ec / 6a ff / 68 e1 bf 96 00 (push ebp; mov ebp,esp; push -1; push imm32).
 static int g_no_auto_defeat;
 
+// "defeat_grace": a mode that builds its start with script commands (player_start "nothing") has
+// nothing on the map yet when the engine first checks for defeat (1 s into the match). In single
+// player the script's creates run at once, but in multiplayer script commands wait MP_HOLD_MS
+// (gamecmd.c) and then leave a few per frame, so the engine saw no units or buildings and defeated
+// every player: "Game over" at once (Napoleonic Wars in the rehearsal, 2026-11-30). Until the
+// game clock [world+0x178] (ms, the same on every machine) passes the grace, the defeat is ignored.
+// The grace is read from the mode of the lobby settings (every machine, like the enemy id) and
+// kept for when the settings can no longer be read.
+static int g_grace_ms;
+static int mode_defeat_grace_ms(void) {
+    DWORD game = *(DWORD *)ADDR_GAME_PTR;
+    void *comm = game ? *(void **)((char *)game + 0x98) : NULL;
+    char *settings = comm ? *(char **)((char *)comm + 0xd54) : NULL;
+    if (settings && g_modes_installed) {
+        const WlCustomMode *cm = mode_of_settings(settings);
+        g_grace_ms = cm ? cm->defeat_grace_ms : 0;
+    }
+    return g_grace_ms;
+}
+
 static void __fastcall hook_set_status(void *player, void *edx, int status) {
     (void)edx;
     if (status == 2 && !wl_gamecmd_in_defeat() && player) {
         int pid = *(int *)((char *)player + 0x1adc);
         int enemy = wl_gamemode_enemy_player();
+        DWORD game = *(DWORD *)0xaf2c58;
+        char *w = game ? *(char **)((char *)game + 0xc8) : NULL;
+        if (w && !*(int *)(w + 0x78)) {
+            int grace = mode_defeat_grace_ms();
+            if (grace > 0 && *(int *)(w + 0x178) < grace) {
+                wl_log("gamemodes: engine defeat of player %d ignored (%d ms into the match, grace %d ms)", pid, *(int *)(w + 0x178), grace);
+                return;
+            }
+        }
         if (g_no_auto_defeat || (enemy && pid == enemy)) {
-            DWORD game = *(DWORD *)0xaf2c58;
-            char *w = game ? *(char **)((char *)game + 0xc8) : NULL;
             if (w && !*(int *)(w + 0x78)) return;
         }
     }
@@ -1022,6 +1229,46 @@ int wl_gamemode_map_tiles(void) {
     if (!settings) return 0;
     int size = *(int *)(settings + 0x90);
     return (size >= 0 && size < 7) ? k_tiles[size] : 0;
+}
+
+// The running mode's music (mod.json "music"): from the match start hook (luagame.c), also for a
+// loaded game. Off when the mod's setting named by "setting" is a bool that is off. Sound only.
+// Returns 1 = playing, 0 = could not start yet (the caller retries), -1 = nothing to play
+// (no custom mode, no "music", switched off by its setting).
+int wl_gamemode_music_start(void) {
+    // The mode comes from the match's GameSettings (+0xac), like the map-start removal
+    // (wl_gamemode_clear_enemy_start), which works at this moment; wl_gamemode_current_key also
+    // requires the mode table entry, and a player once got a match with no music and no log line.
+    DWORD game = *(DWORD *)ADDR_GAME_PTR;
+    void *comm = game ? *(void **)((char *)game + 0x98) : NULL;
+    char *settings = comm ? *(char **)((char *)comm + 0xd54) : NULL;
+    if (!settings) return 0;                                  // no settings yet: retry
+    const WlCustomMode *cm = mode_of_settings(settings);
+    if (!cm || !cm->music_n) return -1;                       // vanilla mode or no "music"
+    const char *key = cm->key;
+    const WlMod *mod = NULL;
+    for (int i = 0; i < g_wl.listed_count; i++)   // mods[] also holds disabled mods (mod_count only counts enabled)
+        if (g_wl.mods[i].enabled && !strcmp(g_wl.mods[i].id, cm->mod)) mod = &g_wl.mods[i];
+    if (!mod) { wl_log("gamemodes: '%s': music: mod '%s' not loaded", key, cm->mod); return -1; }
+    if (cm->music_setting[0]) {
+        static WlSetting set[64];
+        int n = wl_settings_load(mod, set, 64);
+        for (int i = 0; i < n; i++)
+            if (!strcmp(set[i].id, cm->music_setting) && set[i].type == WL_SET_BOOL && !set[i].on) {
+                wl_log("gamemodes: '%s': music off (setting '%s')", cm->key, cm->music_setting);
+                return -1;
+            }
+    }
+    static char paths[12][MAX_PATH];
+    const char *list[12];
+    for (int i = 0; i < cm->music_n; i++) {
+        snprintf(paths[i], sizeof paths[i], "%s\\%s", mod->dir, cm->music[i]);
+        for (char *c = paths[i]; *c; c++) if (*c == '/') *c = '\\';
+        list[i] = paths[i];
+    }
+    if (wl_music_play_list(list, cm->music_n, 1, cm->music_shuffle)) return 1;
+    wl_log("gamemodes: '%s': music: could not start (%d track(s), first '%s'), will retry", cm->key, cm->music_n, paths[0]);
+    return 0;
 }
 
 const char *wl_gamemode_current_key(void) {

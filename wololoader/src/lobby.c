@@ -38,7 +38,7 @@ static void __fastcall reject_hook(void *comm, void *edx, void *payload, int rea
 //   55 / 8b ec / 6a ff (5 bytes). Hooked: after it returns we add our button.
 // - GameSetupScreen vtable 0x9d0d10, slot 49 (event: self, panel, code, a, b; ret 0x10) =
 //   0x48d430 (base handler, checked in the exe); we replace the entry in THIS vtable only,
-//   catch our button and pass everything else on (same pattern as mpguard.c / ui_mods.c).
+//   catch our button and pass everything else on (same pattern as ui_mods.c).
 // - Buttons: 0x48df30 add_button (ui_mods.c), coordinates in the screen's reference size
 //   [screen+0x130]/[+0x134] (menu.c), placed right of "Change Lobby Name".
 typedef void *(__thiscall *LobbyCtor_t)(void *self, void *parent);   // ctor returns this in eax

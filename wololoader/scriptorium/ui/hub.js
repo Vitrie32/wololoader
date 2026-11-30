@@ -119,6 +119,10 @@
     if (tabHub) tabHub.classList.toggle('active', hubState.active);
     if (panelMods) panelMods.hidden = hubState.active;
     if (panelHub) panelHub.hidden = !hubState.active;
+    // The third home tab (Mod Packs, packs.js) is left whenever one of these two is chosen.
+    document.getElementById('tab-mod-packs')?.classList.remove('active');
+    const panelPacks = document.getElementById('packs-home-panel');
+    if (panelPacks) panelPacks.hidden = true;
 
     if (hubState.active) {
       if (!hubState.index && !hubState.loading) {

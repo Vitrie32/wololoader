@@ -1,0 +1,221 @@
+/* ************ NAPOLEONIC FIELD ************ */
+/* Map of the Napoleonic Wars game mode (Wololoader example mod); the mode picks it by itself in   */
+/* a single-player lobby (mod.json "map"). Open farmland for line battles: every player gets a big */
+/* grassy land, and the gaps between the lands are rivers (the base terrain is water). Shallow     */
+/* fords cross every river (connections), a few small woods, low hills, and villages: Gaia houses,  */
+/* farms, hay stacks, carts and ruins as scenery.                                                  */
+/* Like every random map it is made from the match's map seed, so every machine of a multiplayer   */
+/* match gets the same map.                                                                        */
+/* Players get only a Town Center here: the mode removes it at game start ("player_start":        */
+/* "nothing") and builds its military camp on that spot (scripts/main.lua NW.build_camp).          */
+
+<PLAYER_SETUP>
+  random_placement
+
+<LAND_GENERATION>
+base_terrain WATER
+
+create_player_lands
+{
+  terrain_type                  GRASS
+  land_percent                  88
+  base_size                     12
+  border_fuzziness              12
+  other_zone_avoidance_distance 4
+  clumping_factor               20
+  left_border                   2
+  right_border                  2
+  top_border                    2
+  bottom_border                 2
+}
+
+<TERRAIN_GENERATION>
+
+/* a little deep water in the middle of the rivers, so they look like rivers and not puddles */
+create_terrain MED_WATER
+{
+  base_terrain                  WATER
+  number_of_clumps              12
+  spacing_to_other_terrain_types 2
+  land_percent                  3
+}
+
+/* fields: patches of other grass and dirt */
+create_terrain GRASS3
+{
+  base_terrain                  GRASS
+  number_of_clumps              24
+  spacing_to_other_terrain_types 1
+  land_percent                  12
+  set_scale_by_size
+}
+create_terrain DIRT3
+{
+  base_terrain                  GRASS
+  number_of_clumps              14
+  spacing_to_other_terrain_types 2
+  land_percent                  5
+  set_scale_by_size
+}
+
+/* few, small woods */
+create_terrain FOREST
+{
+  base_terrain                  GRASS
+  spacing_to_other_terrain_types 5
+  land_percent                  3
+  number_of_clumps              8
+  set_avoid_player_start_areas
+  set_scale_by_groups
+}
+create_terrain FOREST
+{
+  base_terrain                  GRASS3
+  spacing_to_other_terrain_types 4
+  land_percent                  1
+  number_of_clumps              6
+  set_avoid_player_start_areas
+  set_scale_by_groups
+}
+
+/* roads between the villages */
+create_terrain ROAD2
+{
+  base_terrain                  GRASS
+  spacing_to_other_terrain_types 3
+  land_percent                  1
+  number_of_clumps              6
+  set_scale_by_size
+}
+
+<ELEVATION_GENERATION>
+create_elevation 3
+{
+  base_terrain                  GRASS
+  number_of_clumps              10
+  number_of_tiles               1200
+  set_scale_by_groups
+  set_scale_by_size
+}
+create_elevation 2
+{
+  base_terrain                  GRASS3
+  number_of_clumps              6
+  number_of_tiles               400
+  set_scale_by_groups
+  set_scale_by_size
+}
+
+<CONNECTION_GENERATION>
+/* fords: shallow water where the paths between the lands cross a river */
+create_connect_all_players_land
+{
+  replace_terrain WATER         SHALLOW
+  replace_terrain MED_WATER     SHALLOW
+  replace_terrain DEEP_WATER    SHALLOW
+  terrain_cost    WATER         7
+  terrain_cost    MED_WATER     9
+  terrain_cost    DEEP_WATER    15
+  terrain_cost    FOREST        7
+  terrain_cost    SHALLOW       3
+  terrain_cost    GRASS         2
+  terrain_cost    GRASS3        2
+  terrain_cost    DIRT3         1
+  terrain_cost    ROAD2         1
+  terrain_size    WATER         3       1
+  terrain_size    MED_WATER     3       1
+  terrain_size    DEEP_WATER    3       1
+  terrain_size    GRASS         0       0
+  terrain_size    FOREST        0       0
+}
+/* more fords: every land to every land, so a river has several crossings */
+create_connect_all_lands
+{
+  replace_terrain WATER         SHALLOW
+  replace_terrain MED_WATER     SHALLOW
+  terrain_cost    WATER         5
+  terrain_cost    MED_WATER     8
+  terrain_cost    FOREST        9
+  terrain_cost    GRASS         3
+  terrain_cost    GRASS3        3
+  terrain_cost    DIRT3         2
+  terrain_cost    SHALLOW       1
+  terrain_size    WATER         2       1
+  terrain_size    MED_WATER     2       1
+}
+
+<OBJECTS_GENERATION>
+/* the spot of each player's camp (the mode replaces this Town Center) */
+create_object TOWN_CENTER
+{
+  set_place_for_every_player
+  group_placement_radius        18
+  min_distance_to_players       0
+  max_distance_to_players       0
+}
+
+/* villages: groups of Gaia houses with farms, hay stacks and carts, away from the camps */
+create_object HOUSE
+{
+  number_of_groups              5
+  number_of_objects             3
+  group_placement_radius        3
+  set_tight_grouping
+  set_gaia_object_only
+  set_scale_by_groups
+  min_distance_to_players       18
+  temp_min_distance_group_placement 16
+}
+create_object FARM
+{
+  number_of_groups              7
+  number_of_objects             2
+  group_placement_radius        2
+  set_gaia_object_only
+  set_scale_by_groups
+  min_distance_to_players       16
+  temp_min_distance_group_placement 10
+}
+create_object HAY_STACK
+{
+  number_of_groups              8
+  number_of_objects             2
+  group_placement_radius        2
+  set_gaia_object_only
+  set_scale_by_groups
+  min_distance_to_players       14
+}
+create_object BROKEN_CART
+{
+  number_of_objects             6
+  set_gaia_object_only
+  set_scale_by_size
+  min_distance_to_players       14
+}
+create_object ROMAN_RUINS
+{
+  number_of_objects             2
+  set_gaia_object_only
+  min_distance_to_players       22
+  temp_min_distance_group_placement 30
+}
+
+/* a few lone trees in the fields */
+create_object OAKTREE
+{
+  number_of_objects             20
+  set_gaia_object_only
+  set_scale_by_size
+  min_distance_to_players       10
+}
+
+/* game for the eye */
+create_object DEER
+{
+  number_of_groups              4
+  number_of_objects             3
+  group_placement_radius        3
+  set_gaia_object_only
+  set_scale_by_groups
+  min_distance_to_players       20
+}

@@ -39,6 +39,25 @@
       "name": "Dev Panel and Lua console",
       "type": "bool",
       "default": true
+    },
+    {
+      "id": "strict_mods",
+      "name": "Strict mods in multiplayer (anti-cheat)",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "id": "camera_zoom",
+      "name": "Camera zoom: Ctrl+wheel (restart)",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "id": "zoom_max",
+      "name": "Camera zoom out limit",
+      "type": "choice",
+      "choices": ["Far (smooth)", "Whole map (slow)", "25%", "50%", "75%"],
+      "default": "Far (smooth)"
     }
   ]
 }

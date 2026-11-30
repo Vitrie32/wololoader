@@ -23,6 +23,7 @@ MIME_TYPES = {
     ".woff2": "font/woff2",
     ".woff":  "font/woff",
     ".ttf":   "font/ttf",
+    ".txt":   "text/plain; charset=utf-8",
 }
 
 def get_content_type(filename):

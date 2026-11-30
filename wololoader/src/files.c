@@ -196,6 +196,61 @@ static void add_mod_taunts(WlAssetTable *t, const char *mod_dir) {
     FindClose(h);
 }
 
+// Custom scenarios (scenarios.c): <mod>\scenarios\<name>.aoe2scenario (.scx/.scx2/.scn too) is
+// served as resources\_common\scenario\<name>, the game's own scenario folder (folder id 0x17,
+// registered in 0x8250b0). The game lists that folder with FindFirstFileA, so the listing hook
+// below adds the mod's scenarios to the Scenario list and the Scenario Editor's load list.
+// Only the top level of scenarios\ and only scenario files (a .lua next to it is not served).
+static void add_mod_scenarios(WlAssetTable *t, const char *mod_dir, const char *mod_id) {
+    char pattern[MAX_PATH];
+    snprintf(pattern, MAX_PATH, "%s\\scenarios\\*", mod_dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !wl_is_scenario_file(fd.cFileName)) continue;
+        char full[MAX_PATH], key[MAX_PATH];
+        snprintf(full, MAX_PATH, "%s\\scenarios\\%s", mod_dir, fd.cFileName);
+        snprintf(key, MAX_PATH, "_common\\scenario\\%s", fd.cFileName);
+        normalize(key);
+        WlAsset *old = tbl_slot(t, key);
+        if (old && old->key) wl_log("scenario: %s ships '%s' too; this copy is used", mod_id, fd.cFileName);
+        tbl_put(t, key, full);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+// A mod scenario saved after the game started (Scriptorium's scenario editor, then Test in game) is not
+// in the table built at start: autostart (scenarios.c wl_scenario_resolve) adds it here before the game
+// opens it, under the same key add_mod_scenarios uses.
+void wl_files_add_mod_scenario(const char *mod_dir, const char *file) {
+    char full[MAX_PATH], key[MAX_PATH];
+    snprintf(full, MAX_PATH, "%s\\scenarios\\%s", mod_dir, file);
+    snprintf(key, MAX_PATH, "_common\\scenario\\%s", file);
+    normalize(key);
+    files_cs_init();
+    EnterCriticalSection(&g_files_cs);
+    WlAsset *a = tbl_slot(&g_tbl, key);
+    int known = a && a->key;
+    if (!known) tbl_put(&g_tbl, key, full);
+    LeaveCriticalSection(&g_files_cs);
+    if (!known) wl_log("scenario: %s added (saved after the game started)", file);
+}
+
+// Campaigns from mods: everything in <mod>\campaigns (the .aoe2campaign files, the map-screen JSON of the
+// same name and the pictures it names, see map_screen_data_info.md in
+// resources\_packages\custom-campaign-fallback) is served as resources\_common\campaign\..., the folder the game lists for
+// Single Player > Campaigns > custom campaigns (folder id 0xb, scenarios.c). Nothing is copied.
+static void add_mod_campaigns(WlAssetTable *t, const char *mod_dir, const char *mod_id) {
+    char dir[MAX_PATH];
+    snprintf(dir, MAX_PATH, "%s\\campaigns", mod_dir);
+    DWORD at = GetFileAttributesA(dir);
+    if (at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY)) return;
+    int n = wl_mod_campaign_count(mod_dir);
+    index_dir(t, dir, "_common\\campaign", 0);
+    if (n) wl_log("campaign: %s ships %d campaign(s)", mod_id, n);
+}
+
 static void populate_asset_table(WlAssetTable *t) {
     // Wololoader's own art first (e.g. the main-menu Mods button with our logo,
     // made by tools/make_menu_icon.py at install). Mods are indexed after it,
@@ -224,6 +279,8 @@ static void populate_asset_table(WlAssetTable *t) {
         index_dir(t, res, "", 0);
         g_remap_mod = NULL;
         add_mod_taunts(t, m->dir);
+        add_mod_scenarios(t, m->dir, m->id);
+        add_mod_campaigns(t, m->dir, m->id);
         if (t->count != before) wl_log("asset override: %s ships %u file(s)", m->id, t->count - before);
     }
     wl_log("asset override: %u file(s) indexed", t->count);
@@ -569,7 +626,14 @@ static BOOL redirect_target(const char *path, char *out) {
     size_t flen = strlen(file);
     if (flen > 4 && _stricmp(file + flen - 4, ".rms") == 0 && wl_gamemode_map_script(file, out, MAX_PATH))
         return TRUE;  // a game mode's own map (gamemodes.c "map")
-    return asset_override(path, out);
+    if (!asset_override(path, out)) return FALSE;
+    // Scenarios: a file of that name in the game's own folder wins (the player's scenario, or
+    // the copy the Scenario Editor saved after editing a mod scenario: saving is a write, which
+    // is never redirected, so it lands in the game folder and must then be what loads).
+    if (wl_is_scenario_file(file) && strstr(out, "\\scenarios\\") && g_real_attr_fwd &&
+        g_real_attr_fwd(path) != INVALID_FILE_ATTRIBUTES)
+        return FALSE;
+    return TRUE;
 }
 
 // The SLP loader probes a file with FindFirstFileA before opening it

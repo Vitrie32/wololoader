@@ -517,6 +517,32 @@ static int sc_run_selftest(const char *game_dir) {
         if (resp) free(resp);
     }
 
+    // Endpoints 11-13 (0.7.5): scenarios. Listing works; names that leave the folder, device
+    // names and bad folders are refused before any file is touched.
+    {
+        struct { const char *method, *path, *body; int want; const char *what; } t[] = {
+            { "GET", "/api/scenarios?folder=Monklanians&game=1", NULL, 200, "GET /api/scenarios lists the mod's and the game's scenarios" },
+            { "GET", "/api/scenarios?folder=..%2F..", NULL, 400, "GET /api/scenarios with a bad folder refused" },
+            { "POST", "/api/scenarios/import", "{\"folder\":\"Monklanians\",\"name\":\"../../evil.scx\"}", 400, "import of a path refused" },
+            { "POST", "/api/scenarios/import", "{\"folder\":\"Monklanians\",\"name\":\"nul.scx\"}", 400, "import of a device name refused" },
+            { "POST", "/api/scenarios/remove", "{\"folder\":\"Monklanians\",\"name\":\"..\\\\mod.json\"}", 400, "remove of a path refused" },
+        };
+        for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+            int status = 0;
+            char *resp = NULL;
+            if (http_raw_request(port, t[i].method, t[i].path, token, t[i].body, &status, &resp, NULL) != 0) {
+                sc_log("[selftest] ERROR: %s: request failed\n", t[i].what);
+                all_ok = 0;
+            } else if (status == t[i].want && (status != 200 || (resp && strstr(resp, "\"mod\":[") && strstr(resp, "\"game\":[")))) {
+                sc_log("[selftest] [scenarios %zu/5] %s: OK (status %d)\n", i + 1, t[i].what, status);
+            } else {
+                sc_log("[selftest] ERROR: %s: status %d (expected %d)\n", t[i].what, status, t[i].want);
+                all_ok = 0;
+            }
+            if (resp) free(resp);
+        }
+    }
+
     // Teardown server thread
     server_stop(&server);
     WaitForSingleObject(hThread, 3000);

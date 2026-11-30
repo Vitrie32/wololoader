@@ -792,96 +792,286 @@
   // Categories, Templates & Graph Creation
   // ==========================================================================
 
+  // Scenarios of the mod (0.7.5, MODDING.md "Scenarios"): new node types, so older graphs are
+  // untouched. The scenario is a name from the mod's scenarios folder (extension optional).
+  NODES.OnScenarioStart = {
+    category: 'event',
+    title: 'On Scenario Start',
+    tooltip: 'Runs at the start of every match of the scenario (Game.OnScenario)',
+    inputs: [],
+    outputs: [{ name: 'exec', kind: 'flow' }],
+    values: { scenario: '' }
+  };
+  NODES.IsScenario = {
+    category: 'data',
+    title: 'Is Scenario',
+    tooltip: 'True while the given scenario is being played (Game.IsScenario)',
+    inputs: [],
+    outputs: [{ name: 'result', type: 'bool' }],
+    values: { scenario: '' }
+  };
+
+  // ==========================================================================
+  // Friendly names (0.7.5). Only what the editor SHOWS changes here: node type ids, port names
+  // and values stay as they were, so saved graphs (scripts/graphs/*.json) load unchanged and give
+  // the same Lua. Per node type:
+  //   title, tip     shown on the node and in the finder
+  //   labels         port / setting name -> label on the node
+  //   common         listed in the finder before "Show all blocks"
+  //   advanced       inputs folded under "More options" until used (linked or not the default)
+  // ==========================================================================
+  const FRIENDLY = {
+    OnGameStart: { title: 'When the game starts', tip: 'Runs once at the start of every game.', common: true },
+    OnGameModeStart: { title: 'When my game mode starts', tip: 'Runs at the start of a game played in the game mode with this id (mod.json game_modes).', labels: { mode: 'mode id' }, common: true },
+    EverySecond: { title: 'Every second', tip: 'Runs once every game second.' },
+    EveryNSeconds: { title: 'Every few seconds', tip: 'Runs again and again, every so many game seconds.', labels: { seconds: 'seconds' }, common: true },
+    OnAgeUp: { title: 'When a player reaches an age', tip: 'Runs when any player advances to the next age. Blocks after it use that player.', labels: { player: 'player', age: 'age' } },
+    OnUnitCreated: { title: 'When a unit is made', tip: 'Runs when a unit is trained or created. Blocks after it use the unit\'s owner as player.', common: true },
+    OnUnitDied: { title: 'When a unit dies', tip: 'Runs when a unit dies, is converted or deleted. Blocks after it use its owner as player.', labels: { id: 'unit id', player: 'owner' }, common: true },
+    OnResearch: { title: 'When a tech is researched', tip: 'Runs when a player finishes a technology. Blocks after it use that player.' },
+    OnBuildingDone: { title: 'When a building is finished', tip: 'Runs when a building is completed. Blocks after it use the building\'s owner as player.', labels: { unit: 'building' } },
+    OnBuildingButton: { title: 'When a building button is pressed', tip: 'Runs when a player presses the button with this name (see "Add a building button"). Blocks after it use the building\'s owner as player.', labels: { button: 'button name' }, common: true },
+    ButtonCondition: { title: 'Can the button be used?', tip: 'Decides if the button with this name is usable right now: follow it with "Allow the button".', labels: { button: 'button name' } },
+    OnScenarioStart: { title: 'When my scenario starts', tip: 'Runs at the start of every match of this scenario of your mod: show the goals, start counters.', labels: { scenario: 'scenario' }, common: true },
+    IsScenario: { title: 'Is it my scenario?', tip: 'True while this scenario is played: use it with "If" in events that run in every game.', labels: { scenario: 'scenario' } },
+    OnMapClick: { title: 'When the map is clicked', tip: 'Runs on a click on the map while "Listen to map clicks" is on.', labels: { button: 'mouse button' } },
+
+    AddResource: { title: 'Give resources', tip: 'Gives (or, with a minus amount, takes) Gold, Food, Wood or Stone.', labels: { amount: 'amount' }, common: true },
+    AddCustomResource: { title: 'Give custom resource', tip: 'Gives (or takes) a resource of your mod, like Faith.', labels: { resource: 'resource id' }, common: true },
+    SetResource: { title: 'Set resource', tip: 'Sets a resource to an exact amount.' },
+    CreateUnit: { title: 'Create a unit', tip: 'Creates a unit at a map position.', labels: { unit: 'unit', x: 'x (tile)', y: 'y (tile)' }, advanced: ['capturable'], common: true },
+    SpawnNearUnit: { title: 'Create a unit near another', tip: 'Creates a unit next to another unit or building.', advanced: ['dx', 'dy', 'capturable'], common: true },
+    ResearchTech: { title: 'Research a tech', tip: 'Gives a player a technology at once.' },
+    SetAge: { title: 'Set age', tip: 'Moves a player to an age at once.' },
+    DeleteUnit: { title: 'Remove a unit', tip: 'Deletes a unit.' },
+    ShowMessage: { title: 'Show a message', tip: 'Shows a line of text in the middle of the screen.', advanced: ['color'], common: true },
+    Chat: { title: 'Chat message', tip: 'Writes a line in the chat.', advanced: ['from'] },
+    PlaySound: { title: 'Play a sound', tip: 'Plays one of the game\'s interface sounds.', common: true },
+    PlaySoundFile: { title: 'Play a sound file', tip: 'Plays a WAV or MP3 file (path from the game folder).' },
+    Wait: { title: 'Wait', tip: 'Waits so many game seconds before the next block.', common: true },
+    Log: { title: 'Write to the log', tip: 'Writes a line to wololoader.log (for testing).' },
+    SetVariable: { title: 'Set variable', tip: 'Stores a value in a variable of this script (More > Variables).' },
+    SetButtonAvailable: { title: 'Allow the button', tip: 'Says if the button is usable (after "Can the button be used?").', labels: { available: 'usable' } },
+    AddBuildingButton: { title: 'Add a building button', tip: 'Puts a button on a building (usually "When the game starts"). Its name is what "When a building button is pressed" listens to.', labels: { building: 'building', button: 'slot (1-15)', name: 'button name', text: 'title', help: 'help text' }, advanced: ['page', 'shared'], common: true },
+    WinGame: { title: 'Player wins', tip: 'The player wins the game.', advanced: ['withAllies'], common: true },
+    DefeatPlayer: { title: 'Player loses', tip: 'The player is defeated.', common: true },
+    MoveUnit: { title: 'Move a unit', tip: 'Orders a unit to walk to a map position.' },
+    AttackUnit: { title: 'Attack', tip: 'Orders a unit to attack another.' },
+    SetCounter: { title: 'Show a counter', tip: 'Shows or updates a line of text in the counter area at the top right.', labels: { name: 'counter name' }, common: true },
+    HideCounter: { title: 'Hide a counter', tip: 'Hides the counter with this name.', labels: { name: 'counter name' } },
+    SetMapClickCapture: { title: 'Listen to map clicks', tip: 'Turns "When the map is clicked" on or off.', labels: { enabled: 'on' } },
+    SetUnitControlDisabled: { title: 'Lock unit control', tip: 'Stops (or allows again) the player from giving orders.' },
+    RestartMatch: { title: 'Restart the match', tip: 'Starts the same match again.' },
+    SetSession: { title: 'Remember a value', tip: 'Keeps a value until the game is closed, also across restarts of the match.' },
+    ClearSession: { title: 'Forget remembered values', tip: 'Clears everything "Remember a value" stored.' },
+
+    Branch: { title: 'If', tip: 'Goes one way when the condition is true, the other way when it is not.', labels: { condition: 'condition', true: 'yes', false: 'no' }, common: true },
+    ForLoop: { title: 'Repeat', tip: 'Repeats the blocks on "each time" for every number from .. to.', labels: { body: 'each time', index: 'number', done: 'then' } },
+    ForEachPlayer: { title: 'For every player', tip: 'Runs the blocks on "each player" once per player. Blocks there use that player.', labels: { body: 'each player', done: 'then' }, common: true },
+    ForEachUnit: { title: 'For every unit in a list', tip: 'Runs the blocks on "each unit" once per unit of the list.', labels: { body: 'each unit', done: 'then' } },
+    Sequence: { title: 'Do in order', tip: 'Runs the three outputs one after the other.', labels: { then1: 'first', then2: 'second', then3: 'third' } },
+
+    LocalPlayer: { title: 'Player on this PC', tip: 'The player playing on this computer. In multiplayer every PC has its own: for changes to the game prefer the event\'s player.' },
+    PlayerById: { title: 'Player number', tip: 'A player by number (1 to 8).' },
+    PlayerResource: { title: 'Player\'s resource', tip: 'How much Gold, Food, Wood, Stone or population a player has.' },
+    GetResource: { title: 'Resource amount', tip: 'How much of a resource (also a custom one) a player has.', common: true },
+    PlayerAge: { title: 'Player\'s age', tip: 'The age a player is in.' },
+    PlayerUnits: { title: 'Player\'s units', tip: 'All units of a player, or of one class.' },
+    UnitsOfType: { title: 'Units of a type', tip: 'A player\'s units of one unit type (for example Town Centers, 109).', common: true },
+    Count: { title: 'How many', tip: 'The number of units in a list.', common: true },
+    UnitProperty: { title: 'Unit property', tip: 'A value of a unit (hit points, position, ...).' },
+    UnitOwner: { title: 'Owner of a unit', tip: 'The player a unit belongs to.' },
+    IsBuilding: { title: 'Is it a building?', tip: 'True when the unit is a building.' },
+    GameTime: { title: 'Game time', tip: 'Game seconds since the start.' },
+    Math: { title: 'Math', tip: 'Adds, subtracts, multiplies or divides two numbers.' },
+    Compare: { title: 'Compare', tip: 'Compares two values (bigger, smaller, equal ...): gives true or false for "If".', common: true },
+    And: { title: 'Both true', tip: 'True when both are true.' },
+    Or: { title: 'Either true', tip: 'True when at least one is true.' },
+    Not: { title: 'Not', tip: 'Turns true into false and false into true.' },
+    JoinText: { title: 'Join text', tip: 'Puts two texts together.' },
+    ToText: { title: 'As text', tip: 'Turns a number into text (for messages and counters).' },
+    RandomNumber: { title: 'Random number', tip: 'A random whole number from min to max.', common: true },
+    GetVariable: { title: 'Variable', tip: 'The value of a variable of this script.' },
+    GameMode: { title: 'Current game mode', tip: 'The id of the custom game mode being played (empty for normal games).' },
+    ModeEnemyPlayer: { title: 'Mode\'s enemy player', tip: 'The computer enemy that a game mode with "enemy_player" adds.' },
+    ModSetting: { title: 'Mod setting', tip: 'The value a player chose for one of your mod\'s settings.' },
+    PlayerCiv: { title: 'Player\'s civilization', tip: 'The civilization id of a player.' },
+    GaiaPlayer: { title: 'Gaia (nature)', tip: 'Player 0: animals, trees and other neutral objects.' },
+    ResourceDeposit: { title: 'Custom resource deposit', tip: 'The unit id of a gatherable custom resource\'s deposit on the map.' },
+    PlayerIsEnemy: { title: 'Are they enemies?', tip: 'True when player A and player B are enemies.' },
+    SelectedUnits: { title: 'Selected units', tip: 'The units the player on this PC has selected.' },
+    UnitPosition: { title: 'Unit position', tip: 'Where a unit stands (x and y tiles).' },
+    MapSize: { title: 'Map size', tip: 'The map\'s width in tiles.' },
+    GetSession: { title: 'Remembered value', tip: 'A value stored with "Remember a value".' }
+  };
+  Object.keys(FRIENDLY).forEach(type => {
+    const def = NODES[type];
+    const f = FRIENDLY[type];
+    if (!def) return;
+    def.internalTitle = def.title;           // the old title, still found by the finder search
+    if (f.title) def.title = f.title;
+    if (f.tip) def.tooltip = f.tip;
+    def.common = !!f.common;
+    def.advanced = f.advanced || [];
+    def.labels = Object.assign({}, def.labels || {}, f.labels || {});
+  });
+
+  // The label of a port or setting on a node: an explicit label, else the friendly label, else
+  // the port name. Flow ports named "exec" show no text (the arrow says it).
+  function portLabel(def, port) {
+    if (port.kind === 'flow' && port.name === 'exec') return '';
+    return port.label || (def.labels && def.labels[port.name]) || port.name;
+  }
+
+
+  // ==========================================================================
+  // The event's player (0.7.5)
+  // A block whose "player" input is not connected uses the player of the event its flow comes
+  // from: the unit's owner for "When a unit is made", the player for "When a player reaches an
+  // age", the player of the loop inside "For every player", ... Before, such a block was an
+  // error ("Input 'player' is required") and was left out of the Lua, so graphs that worked
+  // before give exactly the same Lua. toLua sets ctx.implicitPlayer; the editor shows a tag.
+  // ==========================================================================
+  const EVENT_PLAYER_LABEL = {
+    OnAgeUp: 'the player', OnUnitDied: 'the owner', OnResearch: 'the player',
+    OnUnitCreated: "the unit's owner", OnBuildingDone: "the building's owner",
+    OnBuildingButton: "the building's owner", ButtonCondition: "the building's owner"
+  };
+
+  function implicitPlayerLabel(graph, node) {
+    const def = NODES[node.type];
+    if (!def || !(def.inputs || []).some(i => i.name === 'player' && i.type === 'player')) return null;
+    let id = node.id;
+    // a value block: look at the block that uses its output (up to a few steps)
+    for (let k = 0; k < 6; k++) {
+      const cur = graph.nodes.find(n => n.id === id);
+      const cdef = cur && NODES[cur.type];
+      if (!cdef) return null;
+      if ((cdef.inputs || []).some(i => i.kind === 'flow')) break;
+      const use = graph.links.find(l => l.from[0] === id);
+      if (!use) return null;
+      id = use.to[0];
+    }
+    const seen = new Set();
+    while (!seen.has(id)) {
+      seen.add(id);
+      const inLink = graph.links.find(l => l.to[0] === id && l.to[1] === 'exec');
+      if (!inLink) return null;
+      const src = graph.nodes.find(n => n.id === inLink.from[0]);
+      if (!src) return null;
+      if (src.type === 'ForEachPlayer' && inLink.from[1] === 'body') return 'auto: each player';
+      const sdef = NODES[src.type];
+      if (sdef && sdef.category === 'event') return EVENT_PLAYER_LABEL[src.type] ? 'auto: ' + EVENT_PLAYER_LABEL[src.type] : null;
+      id = src.id;
+    }
+    return null;
+  }
+
   const CATEGORY_ORDER = ['event', 'action', 'flow', 'data'];
   const CATEGORY_LABELS = {
-    event: 'Events',
-    action: 'Actions',
-    flow: 'Flow',
+    event: 'When... (start here)',
+    action: 'Do',
+    flow: 'Decide and repeat',
     data: 'Values'
   };
 
+  // Starter scripts (Templates menu, and the cards of an empty script). 0.7.5: friendlier titles
+  // and fewer blocks: blocks after an event use the event's player when their player is not
+  // connected, so the "Owner of a unit" / "Player on this PC" helper blocks are gone.
+  // Inserting a template only adds blocks; saved graphs never refer to templates.
   const TEMPLATES = [
     {
       id: 'unit-created-gold',
-      title: 'Give gold when a unit is created',
-      desc: 'On Unit Created -> Unit Owner -> Add Resource (Gold)',
+      starter: true,
+      title: 'Gold for every unit made',
+      desc: 'When a unit is made, its owner gets 25 Gold.',
       nodes: [
         { ref: 'ev', type: 'OnUnitCreated', x: 60, y: 120 },
-        { ref: 'own', type: 'UnitOwner', x: 340, y: 205 },
-        { ref: 'add', type: 'AddResource', x: 620, y: 120, values: { resource: 'Gold', amount: 25 } }
+        { ref: 'add', type: 'AddResource', x: 400, y: 120, values: { resource: 'Gold', amount: 25 } }
       ],
       links: [
-        ['ev', 'exec', 'add', 'exec'],
-        ['ev', 'unit', 'own', 'unit'],
-        ['own', 'player', 'add', 'player']
+        ['ev', 'exec', 'add', 'exec']
       ]
     },
     {
       id: 'market-button',
-      title: 'Button on the Market',
-      desc: 'Register a command button on Market (84) and handle clicks',
+      starter: true,
+      title: 'A button on the Market',
+      desc: 'Adds a button to the Market; pressing it gives 50 Gold.',
       nodes: [
         { ref: 'start', type: 'OnGameStart', x: 60, y: 80 },
-        { ref: 'btn', type: 'AddBuildingButton', x: 350, y: 80, values: { building: 84, page: 1, button: 10, name: 'market_gift', text: 'Trade Gift', help: 'Gain 50 Gold', icon: '32' } },
+        { ref: 'btn', type: 'AddBuildingButton', x: 380, y: 80, values: { building: 84, page: 1, button: 10, name: 'market_gift', text: 'Trade Gift', help: 'Gain 50 Gold', icon: '32' } },
         { ref: 'press', type: 'OnBuildingButton', x: 60, y: 420, values: { button: 'market_gift' } },
-        { ref: 'own', type: 'UnitOwner', x: 350, y: 505 },
-        { ref: 'gold', type: 'AddResource', x: 630, y: 420, values: { resource: 'Gold', amount: 50 } }
+        { ref: 'gold', type: 'AddResource', x: 420, y: 420, values: { resource: 'Gold', amount: 50 } }
       ],
       links: [
         ['start', 'exec', 'btn', 'exec'],
-        ['press', 'exec', 'gold', 'exec'],
-        ['press', 'building', 'own', 'unit'],
-        ['own', 'player', 'gold', 'player']
+        ['press', 'exec', 'gold', 'exec']
       ]
     },
     {
       id: 'game-mode-rules',
-      title: 'Game mode rules at start',
-      desc: 'On Game Mode Start -> give starting gold and show a message',
+      starter: true,
+      title: 'Rules of my game mode',
+      desc: 'When your game mode starts, every player gets 500 Gold and a message shows.',
       nodes: [
         { ref: 'mode', type: 'OnGameModeStart', x: 60, y: 110, values: { mode: 'my_mode' } },
-        { ref: 'lp', type: 'LocalPlayer', x: 60, y: 270 },
-        { ref: 'gold', type: 'AddResource', x: 360, y: 110, values: { resource: 'Gold', amount: 500 } },
-        { ref: 'msg', type: 'ShowMessage', x: 660, y: 110, values: { text: 'Mode started!', color: 36 } }
+        { ref: 'each', type: 'ForEachPlayer', x: 380, y: 110 },
+        { ref: 'gold', type: 'AddResource', x: 680, y: 60, values: { resource: 'Gold', amount: 500 } },
+        { ref: 'msg', type: 'ShowMessage', x: 680, y: 280, values: { text: 'Mode started!', color: 36 } }
       ],
       links: [
-        ['mode', 'exec', 'gold', 'exec'],
-        ['lp', 'player', 'gold', 'player'],
-        ['gold', 'exec', 'msg', 'exec']
+        ['mode', 'exec', 'each', 'exec'],
+        ['each', 'body', 'gold', 'exec'],
+        ['each', 'done', 'msg', 'exec']
       ]
     },
     {
       id: 'every-10s-custom-res',
-      title: 'Every 10 seconds add a custom resource',
-      desc: 'Every N Seconds (10) -> Local Player -> Add Custom Resource',
+      starter: true,
+      title: 'Income of a custom resource',
+      desc: 'Every 10 seconds every player gets 5 of your resource (resource id "faith").',
       nodes: [
         { ref: 'ev', type: 'EveryNSeconds', x: 60, y: 120, values: { seconds: 10 } },
-        { ref: 'lp', type: 'LocalPlayer', x: 60, y: 270 },
-        { ref: 'res', type: 'AddCustomResource', x: 360, y: 120, values: { resource: 'faith', amount: 5 } }
+        { ref: 'each', type: 'ForEachPlayer', x: 360, y: 120 },
+        { ref: 'res', type: 'AddCustomResource', x: 660, y: 120, values: { resource: 'faith', amount: 5 } }
       ],
       links: [
-        ['ev', 'exec', 'res', 'exec'],
-        ['lp', 'player', 'res', 'player']
+        ['ev', 'exec', 'each', 'exec'],
+        ['each', 'body', 'res', 'exec']
+      ]
+    },
+    {
+      id: 'scenario-goal',
+      title: 'Goal of my scenario',
+      desc: 'When your scenario starts, its goal shows with the objective sound.',
+      nodes: [
+        { ref: 'ev', type: 'OnScenarioStart', x: 60, y: 120, values: { scenario: 'My Scenario' } },
+        { ref: 'msg', type: 'ShowMessage', x: 400, y: 120, values: { text: 'Destroy the enemy Castle!' } },
+        { ref: 'snd', type: 'PlaySound', x: 720, y: 120, values: { sound: 'Objective' } }
+      ],
+      links: [
+        ['ev', 'exec', 'msg', 'exec'],
+        ['msg', 'exec', 'snd', 'exec']
       ]
     },
     {
       id: 'spawn-deposits-tc',
-      title: 'Spawn custom deposits near every Town Center',
-      desc: 'On Game Start -> For Each Player -> Town Centers (109) -> Spawn Near Unit (Gaia)',
+      title: 'Deposits next to every Town Center',
+      desc: 'At the start, two deposits of a gatherable custom resource ("crystal") appear beside each Town Center.',
       nodes: [
         { ref: 'start', type: 'OnGameStart', x: 40, y: 100 },
-        { ref: 'fep', type: 'ForEachPlayer', x: 280, y: 100 },
-        { ref: 'tcs', type: 'UnitsOfType', x: 280, y: 280, values: { unitType: 109 } },
-        { ref: 'feu', type: 'ForEachUnit', x: 560, y: 100 },
-        { ref: 'gaia', type: 'GaiaPlayer', x: 560, y: 290 },
-        { ref: 'dep', type: 'ResourceDeposit', x: 560, y: 390, values: { resource: 'crystal' } },
-        { ref: 'sp1', type: 'SpawnNearUnit', x: 860, y: 100, values: { dx: 5, dy: 0 } },
-        { ref: 'sp2', type: 'SpawnNearUnit', x: 1140, y: 100, values: { dx: -5, dy: 0 } }
+        { ref: 'fep', type: 'ForEachPlayer', x: 300, y: 100 },
+        { ref: 'tcs', type: 'UnitsOfType', x: 300, y: 300, values: { unitType: 109 } },
+        { ref: 'feu', type: 'ForEachUnit', x: 580, y: 100 },
+        { ref: 'gaia', type: 'GaiaPlayer', x: 580, y: 310 },
+        { ref: 'dep', type: 'ResourceDeposit', x: 580, y: 410, values: { resource: 'crystal' } },
+        { ref: 'sp1', type: 'SpawnNearUnit', x: 880, y: 100, values: { dx: 5, dy: 0 } },
+        { ref: 'sp2', type: 'SpawnNearUnit', x: 1160, y: 100, values: { dx: -5, dy: 0 } }
       ],
       links: [
         ['start', 'exec', 'fep', 'exec'],
         ['fep', 'body', 'feu', 'exec'],
-        ['fep', 'player', 'tcs', 'player'],
         ['tcs', 'units', 'feu', 'units'],
         ['feu', 'body', 'sp1', 'exec'],
         ['gaia', 'player', 'sp1', 'player'],
@@ -895,28 +1085,26 @@
     },
     {
       id: 'passive-building-income',
-      title: 'Passive custom resource per building',
-      desc: 'Every 10s -> For Each Player -> count Monasteries (104) -> Add Custom Resource',
+      title: 'Income per building',
+      desc: 'Every 10 seconds each player gets 1 "faith" per Monastery (104) they own.',
       nodes: [
         { ref: 'ev', type: 'EveryNSeconds', x: 40, y: 110, values: { seconds: 10 } },
         { ref: 'fep', type: 'ForEachPlayer', x: 300, y: 110 },
-        { ref: 'bld', type: 'UnitsOfType', x: 300, y: 290, values: { unitType: 104 } },
-        { ref: 'cnt', type: 'Count', x: 580, y: 290 },
+        { ref: 'bld', type: 'UnitsOfType', x: 300, y: 300, values: { unitType: 104 } },
+        { ref: 'cnt', type: 'Count', x: 580, y: 300 },
         { ref: 'add', type: 'AddCustomResource', x: 840, y: 110, values: { resource: 'faith', amount: 1 } }
       ],
       links: [
         ['ev', 'exec', 'fep', 'exec'],
         ['fep', 'body', 'add', 'exec'],
-        ['fep', 'player', 'bld', 'player'],
         ['bld', 'units', 'cnt', 'list'],
-        ['fep', 'player', 'add', 'player'],
         ['cnt', 'count', 'add', 'amount']
       ]
     },
     {
       id: 'hud-counter-update',
-      title: 'Live HUD counter in top-right bar',
-      desc: 'Every Second -> read custom resource -> Set HUD Counter',
+      title: 'A live counter at the top right',
+      desc: 'Every second the counter shows how much "crystal" the player on this PC has.',
       nodes: [
         { ref: 'ev', type: 'EverySecond', x: 40, y: 110 },
         { ref: 'lp', type: 'LocalPlayer', x: 40, y: 260 },
@@ -935,40 +1123,33 @@
     },
     {
       id: 'castle-spend-resource',
-      title: 'Spend custom resource at Castle to summon a unit',
-      desc: 'Castle (82) button with cost check (50 crystal) -> deduct resource & spawn Champion',
+      title: 'Buy a unit with a custom resource',
+      desc: 'A Castle (82) button, usable with 50 "crystal": it takes the crystal and creates a Champion.',
       nodes: [
         { ref: 'start', type: 'OnGameStart', x: 40, y: 60 },
         { ref: 'btn', type: 'AddBuildingButton', x: 320, y: 60, values: { building: 82, page: 1, button: 10, name: 'summon_champ', text: 'Summon Champion', help: 'Costs 50 Crystal', icon: '32' } },
-        { ref: 'cond', type: 'ButtonCondition', x: 40, y: 380, values: { button: 'summon_champ' } },
-        { ref: 'cown', type: 'UnitOwner', x: 320, y: 470 },
-        { ref: 'cres', type: 'GetResource', x: 560, y: 470, values: { resource: 'crystal' } },
-        { ref: 'cmp', type: 'Compare', x: 820, y: 470, values: { op: '>=', b: 50 } },
-        { ref: 'avail', type: 'SetButtonAvailable', x: 1060, y: 380 },
-        { ref: 'press', type: 'OnBuildingButton', x: 40, y: 660, values: { button: 'summon_champ' } },
-        { ref: 'pown', type: 'UnitOwner', x: 320, y: 760 },
-        { ref: 'pay', type: 'AddCustomResource', x: 580, y: 660, values: { resource: 'crystal', amount: -50 } },
-        { ref: 'sp', type: 'SpawnNearUnit', x: 880, y: 660, values: { unit: 567, dx: 3, dy: 3 } }
+        { ref: 'cond', type: 'ButtonCondition', x: 40, y: 400, values: { button: 'summon_champ' } },
+        { ref: 'cres', type: 'GetResource', x: 340, y: 500, values: { resource: 'crystal' } },
+        { ref: 'cmp', type: 'Compare', x: 620, y: 500, values: { op: '>=', b: 50 } },
+        { ref: 'avail', type: 'SetButtonAvailable', x: 900, y: 400 },
+        { ref: 'press', type: 'OnBuildingButton', x: 40, y: 700, values: { button: 'summon_champ' } },
+        { ref: 'pay', type: 'AddCustomResource', x: 360, y: 700, values: { resource: 'crystal', amount: -50 } },
+        { ref: 'sp', type: 'SpawnNearUnit', x: 680, y: 700, values: { unit: 567, dx: 3, dy: 3 } }
       ],
       links: [
         ['start', 'exec', 'btn', 'exec'],
         ['cond', 'exec', 'avail', 'exec'],
-        ['cond', 'building', 'cown', 'unit'],
-        ['cown', 'player', 'cres', 'player'],
         ['cres', 'amount', 'cmp', 'a'],
         ['cmp', 'result', 'avail', 'available'],
         ['press', 'exec', 'pay', 'exec'],
-        ['press', 'building', 'pown', 'unit'],
-        ['pown', 'player', 'pay', 'player'],
         ['pay', 'exec', 'sp', 'exec'],
-        ['pown', 'player', 'sp', 'player'],
         ['press', 'building', 'sp', 'near']
       ]
     },
     {
       id: 'click-to-spawn',
-      title: 'Click on the map to spawn units',
-      desc: 'Enable map click capture at start -> On Map Click -> left-click spawns Archer + plays Villager sound, right-click exits',
+      title: 'Click the map to create archers',
+      desc: 'A left click on the map creates an Archer there; a right click stops listening.',
       nodes: [
         { ref: 'start', type: 'OnGameStart', x: 40, y: 60 },
         { ref: 'cap_on', type: 'SetMapClickCapture', x: 320, y: 60, values: { enabled: true } },
@@ -994,6 +1175,9 @@
       ]
     }
   ];
+
+  // Starter layouts are spread out a little more: node titles and labels are longer now.
+  TEMPLATES.forEach(t => t.nodes.forEach(n => { n.x = Math.round(n.x * 1.3); n.y = Math.round(n.y * 1.3); }));
 
   function escHtml(str) {
     if (str === null || str === undefined) return '';
@@ -1029,6 +1213,7 @@
       container,
       catalog,
       onChange,
+      scenarios: opts.scenarios || null,   // () => names of the mod's scenarios (pickers)
       pan: { x: 0, y: 0 },
       zoom: 1,
       selectedNodes: new Set(),
@@ -1069,9 +1254,9 @@
     const toolbar = document.createElement('div');
     toolbar.className = 'scgraph-toolbar';
     toolbar.innerHTML = `
-      <button type="button" class="btn btn-save btn-sm" id="scg-add-node" title="Add Node (Space or double-click canvas)">+ Add node</button>
+      <button type="button" class="btn btn-save btn-sm" id="scg-add-node" title="Add a block (Space or double-click the canvas)">+ Add block</button>
       <div class="sc-more-wrap">
-        <button type="button" class="btn btn-wood btn-sm" id="scg-templates-btn" data-more-toggle aria-haspopup="true" aria-expanded="false" title="Insert a ready-made starter graph">Templates &#9662;</button>
+        <button type="button" class="btn btn-wood btn-sm" id="scg-templates-btn" data-more-toggle aria-haspopup="true" aria-expanded="false" title="Insert a ready-made starter script">Starters &#9662;</button>
         <div class="sc-more-menu scgraph-more-menu scgraph-templates-menu" hidden>
           ${TEMPLATES.map(t => `
             <button type="button" class="sc-more-item scgraph-tpl-item" data-template="${t.id}">
@@ -1096,7 +1281,7 @@
           <button type="button" class="sc-more-item" id="scg-lua" title="Show Generated Lua">Generated Lua</button>
         </div>
       </div>
-      <span class="scgraph-help-line">Drag from a pin to connect; Space to add a node</span>
+      <span class="scgraph-help-line">Drag from a dot to another to connect; Space adds a block</span>
     `;
     container.appendChild(toolbar);
 
@@ -1104,8 +1289,23 @@
     emptyHint.className = 'scgraph-empty-hint';
     emptyHint.id = 'scg-empty-hint';
     emptyHint.hidden = graph.nodes.length > 0;
-    emptyHint.innerHTML = 'Empty script &mdash; click <strong>+ Add node</strong> (or press <strong>Space</strong> / double-click) to add a node, or pick a starter from <strong>Templates</strong>.';
+    // Empty script: start from a starter (one click) or add a first block. Every script begins
+    // with a "When..." block (an event); "Do" blocks hang after it.
+    emptyHint.innerHTML = `
+      <div class="scgraph-empty-title">Start your script</div>
+      <p class="scgraph-empty-text">A script is a chain of blocks: a <strong>When...</strong> block (something that happens in the game), then the blocks that <strong>do</strong> something. Pick a starter or add a block.</p>
+      <div class="scgraph-empty-cards">
+        ${TEMPLATES.filter(t => t.starter).map(t => `
+          <button type="button" class="scgraph-empty-card" data-template="${t.id}">
+            <span class="scgraph-empty-card-title">${escHtml(t.title)}</span>
+            <span class="scgraph-empty-card-desc">${escHtml(t.desc)}</span>
+          </button>`).join('')}
+      </div>
+      <p class="scgraph-empty-foot">or press <strong>Space</strong>, double-click the canvas or use <strong>+ Add block</strong></p>`;
     container.appendChild(emptyHint);
+    emptyHint.querySelectorAll('[data-template]').forEach(btn => {
+      btn.addEventListener('click', () => { insertTemplate(state, btn.dataset.template); fitView(state); });
+    });
 
     const canvas = document.createElement('div');
     canvas.className = 'scgraph-canvas';
@@ -1161,10 +1361,18 @@
 
     updateCanvasSize(state);
     render(state);
+    // dialogs opened from the editor (icon library, ...) take its dark look (studio.css)
+    document.body.classList.add('scgraph-open');
+    const offObserver = new MutationObserver(() => {
+      if (!container.isConnected) { document.body.classList.remove('scgraph-open'); offObserver.disconnect(); }
+    });
+    offObserver.observe(document.body, { childList: true, subtree: true });
 
     return {
       getGraph: () => JSON.parse(JSON.stringify(state.graph)),
       destroy: () => {
+        document.body.classList.remove('scgraph-open');
+        offObserver.disconnect();
         document.removeEventListener('keydown', onKeyDownBound);
         document.removeEventListener('keyup', onKeyUpBound);
         resizeObserver.disconnect();
@@ -1223,7 +1431,20 @@
       const outputs = def.outputs || [];
       const values = node.values || {};
 
+      // "More options": advanced inputs stay folded while they are not linked and keep their
+      // default value (the node's values in the saved graph are not touched by folding).
+      const isUsed = (inp) => {
+        if (hasLinkTo(graph, node.id, inp.name)) return true;
+        const v = values[inp.name];
+        const d = def.values ? def.values[inp.name] : undefined;
+        return v !== undefined && v !== '' && v !== d;
+      };
+      const foldable = inputs.filter(inp => (def.advanced || []).includes(inp.name) && !isUsed(inp));
+      const expanded = state.expanded && state.expanded.has(node.id);
+      const autoPlayer = implicitPlayerLabel(graph, node);
+
       inputs.forEach((inp, idx) => {
+        if (!expanded && foldable.includes(inp)) return;
         const row = document.createElement('div');
         row.className = 'scgraph-port-row input';
 
@@ -1235,11 +1456,22 @@
 
         const label = document.createElement('span');
         label.className = 'scgraph-port-label';
-        label.textContent = inp.label || inp.name;
+        label.textContent = portLabel(def, inp);
         row.appendChild(label);
 
-        // Inline input if no link
-        if (!inp.kind && !hasLinkTo(graph, node.id, inp.name)) {
+        // Unlinked player of a block after an event that has one: the event's player is used
+        // (toLua: ctx.implicitPlayer). Say so instead of leaving the port looking empty.
+        if (inp.name === 'player' && inp.type === 'player' && autoPlayer && !hasLinkTo(graph, node.id, 'player')) {
+          const tag = document.createElement('span');
+          tag.className = 'scgraph-auto-tag';
+          tag.textContent = autoPlayer;
+          tag.title = 'Not connected: the player of the event above is used. Connect a player to choose another.';
+          row.appendChild(tag);
+        }
+
+        // Inline input if no link (none for a player the event gives)
+        const autoShown = inp.name === 'player' && inp.type === 'player' && autoPlayer && values.player === undefined;
+        if (!inp.kind && !autoShown && !hasLinkTo(graph, node.id, inp.name)) {
           const val = values[inp.name] !== undefined ? values[inp.name] : (def.values ? def.values[inp.name] : undefined);
           const input = createInlineInput(state, node, inp, val);
           if (input) row.appendChild(input);
@@ -1266,13 +1498,28 @@
         body.appendChild(row);
       });
 
+      if (foldable.length) {
+        const more = document.createElement('button');
+        more.type = 'button';
+        more.className = 'scgraph-more-opts';
+        more.textContent = expanded ? 'Fewer options' : `More options (${foldable.length})`;
+        more.addEventListener('mousedown', e => e.stopPropagation());
+        more.addEventListener('click', e => {
+          e.stopPropagation();
+          if (!state.expanded) state.expanded = new Set();
+          if (expanded) state.expanded.delete(node.id); else state.expanded.add(node.id);
+          render(state);
+        });
+        body.appendChild(more);
+      }
+
       outputs.forEach((out, idx) => {
         const row = document.createElement('div');
         row.className = 'scgraph-port-row output';
 
         const label = document.createElement('span');
         label.className = 'scgraph-port-label';
-        label.textContent = out.name;
+        label.textContent = portLabel(def, out);
         row.appendChild(label);
 
         const port = document.createElement('div');
@@ -1503,38 +1750,69 @@
       return sel;
     }
 
-    if (inputDef.name === 'unit' && type === 'number' && state.catalog.units) {
-      const sel = document.createElement('select');
-      sel.className = 'scgraph-inline-input';
-      state.catalog.units.slice(0, 50).forEach(u => {
-        const opt = document.createElement('option');
-        opt.value = u.id;
-        opt.textContent = `${u.id}: ${u.name}`;
-        opt.selected = u.id === value;
-        sel.appendChild(opt);
-      });
-      sel.addEventListener('change', () => {
-        node.values[inputDef.name] = parseInt(sel.value);
+    // Scenario names: a text box with the mod's scenario files as suggestions (opts.scenarios).
+    if (inputDef.name === 'scenario' && typeof state.scenarios === 'function') {
+      const listId = 'scg-list-scenarios';
+      let dl = state.container.querySelector('#' + listId);
+      if (!dl) { dl = document.createElement('datalist'); dl.id = listId; state.container.appendChild(dl); }
+      const names = state.scenarios() || [];
+      dl.innerHTML = names.map(n => `<option value="${escHtml(n)}"></option>`).join('');
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'scgraph-inline-input';
+      input.setAttribute('list', listId);
+      input.placeholder = names.length ? 'pick a scenario' : 'no scenarios in this mod yet';
+      input.value = value === undefined ? '' : String(value);
+      input.addEventListener('mousedown', e => e.stopPropagation());
+      input.addEventListener('input', () => {
+        node.values[inputDef.name] = input.value;
         notifyChange(state);
       });
-      return sel;
+      return input;
     }
 
-    if (inputDef.name === 'tech' && state.catalog.techs) {
-      const sel = document.createElement('select');
-      sel.className = 'scgraph-inline-input';
-      state.catalog.techs.slice(0, 50).forEach(t => {
-        const opt = document.createElement('option');
-        opt.value = t.id;
-        opt.textContent = `${t.id}: ${t.name}`;
-        opt.selected = t.id === value;
-        sel.appendChild(opt);
-      });
-      sel.addEventListener('change', () => {
-        node.values[inputDef.name] = parseInt(sel.value);
+    // Unit and tech ids: a number box with the game's names as suggestions (all of them, not
+    // only the first 50 ids as before) and the chosen name beside it. Values stay numbers.
+    const pickList = (inputDef.name === 'unit' && type === 'number') ? 'units'
+      : (inputDef.name === 'tech' ? 'techs' : null);
+    if (pickList && state.catalog[pickList]) {
+      const listId = 'scg-list-' + pickList;
+      if (!state.container.querySelector('#' + listId)) {
+        const dl = document.createElement('datalist');
+        dl.id = listId;
+        const seen = new Set();
+        dl.innerHTML = state.catalog[pickList]
+          .filter(x => x.name && !seen.has(x.id) && seen.add(x.id))
+          .map(x => `<option value="${x.id}">${escHtml(x.name)}</option>`).join('');
+        state.container.appendChild(dl);
+      }
+      const nameOf = (v) => {
+        const hit = state.catalog[pickList].find(x => x.id === Number(v));
+        return hit && hit.name ? hit.name : '';
+      };
+      const wrap = document.createElement('span');
+      wrap.className = 'scgraph-pick';
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.inputMode = 'numeric';
+      input.className = 'scgraph-inline-input scgraph-pick-id';
+      input.setAttribute('list', listId);
+      input.value = value === undefined || value === null ? '' : String(value);
+      input.placeholder = pickList === 'units' ? 'unit id' : 'tech id';
+      const name = document.createElement('span');
+      name.className = 'scgraph-pick-name';
+      name.textContent = nameOf(value);
+      input.addEventListener('mousedown', e => e.stopPropagation());
+      input.addEventListener('change', () => {
+        const n = parseInt(input.value, 10);
+        if (Number.isFinite(n)) node.values[inputDef.name] = n;
+        else delete node.values[inputDef.name];
+        name.textContent = nameOf(n);
         notifyChange(state);
       });
-      return sel;
+      wrap.appendChild(input);
+      wrap.appendChild(name);
+      return wrap;
     }
 
     if (type === 'bool') {
@@ -2021,6 +2299,11 @@
       refToId[spec.ref] = id;
       const values = def.values ? JSON.parse(JSON.stringify(def.values)) : {};
       if (spec.values) Object.assign(values, JSON.parse(JSON.stringify(spec.values)));
+      // scenario starters: the mod's first scenario instead of the placeholder name
+      if ('scenario' in values && typeof state.scenarios === 'function') {
+        const names = state.scenarios() || [];
+        if (names.length) values.scenario = names[0];
+      }
       state.graph.nodes.push({
         id,
         type: spec.type,
@@ -2047,6 +2330,13 @@
   // ==========================================================================
   // Node Finder
   // ==========================================================================
+
+  function showAllBlocks() {
+    try { return localStorage.getItem('scgraph.showAll') === '1'; } catch (_) { return false; }
+  }
+  function setShowAllBlocks(on) {
+    try { localStorage.setItem('scgraph.showAll', on ? '1' : '0'); } catch (_) { /* private mode */ }
+  }
 
   function openFinder(state, pos, callback) {
     if (state.finder) state.finder.remove();
@@ -2075,7 +2365,7 @@
 
     finder.innerHTML = `
       <div class="scgraph-finder-search">
-        <input type="text" placeholder="Search nodes by name or description..." autofocus>
+        <input type="text" placeholder="Search blocks: gold, unit, message, button..." autofocus>
       </div>
       <div class="scgraph-finder-results"></div>
     `;
@@ -2114,12 +2404,17 @@
 
       const q = (query || '').trim().toLowerCase();
       const categories = { event: [], action: [], flow: [], data: [] };
+      // Without a search only the common blocks are listed, until "Show all blocks" is pressed
+      // (remembered). A search always looks through all of them.
+      let hiddenCount = 0;
 
       Object.keys(NODES).forEach(type => {
         const def = NODES[type];
         const catLabel = CATEGORY_LABELS[def.category] || def.category;
+        if (!q && !showAllBlocks() && !def.common) { hiddenCount++; return; }
         const hit = !q
           || def.title.toLowerCase().includes(q)
+          || (def.internalTitle || '').toLowerCase().includes(q)
           || (def.tooltip || '').toLowerCase().includes(q)
           || catLabel.toLowerCase().includes(q)
           || type.toLowerCase().includes(q)
@@ -2151,7 +2446,16 @@
       });
 
       if (items.length === 0) {
-        results.innerHTML = '<div class="scgraph-finder-empty">No matching nodes.</div>';
+        results.innerHTML = '<div class="scgraph-finder-empty">No matching blocks.</div>';
+      }
+      if (!q) {
+        const more = document.createElement('button');
+        more.type = 'button';
+        more.className = 'scgraph-finder-more';
+        more.textContent = showAllBlocks() ? 'Show only the common blocks' : `Show all blocks (${hiddenCount} more)`;
+        more.addEventListener('mousedown', e => e.preventDefault());
+        more.addEventListener('click', () => { setShowAllBlocks(!showAllBlocks()); renderResults(input.value); input.focus(); });
+        results.appendChild(more);
       }
 
       selectedIdx = 0;
@@ -2239,28 +2543,37 @@
       panel.innerHTML = `
         <div class="scgraph-vars-header">
           <span class="scgraph-vars-title">Variables</span>
-          <button class="btn btn-wood btn-xs">+ Add</button>
+          <button type="button" class="btn btn-wood btn-xs" data-vars-add>+ Add</button>
+          <button type="button" class="scgraph-panel-close" data-vars-close title="Close" aria-label="Close">&times;</button>
         </div>
+        <p class="scgraph-vars-help">A variable keeps a value while the game runs: change it with <b>Set variable</b>, read it with <b>Variable</b>. Names: letters, digits and _.</p>
+        <div class="scgraph-var-head" aria-hidden="true"><span>Name</span><span>Kind</span><span>Start value</span><span></span></div>
         <div class="scgraph-vars-body"></div>
       `;
 
       const body = panel.querySelector('.scgraph-vars-body');
+      if (!state.graph.vars.length) {
+        body.innerHTML = '<p class="scgraph-vars-empty">No variables yet.</p>';
+      }
+      const goodName = (n) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n);
       state.graph.vars.forEach((v, idx) => {
         const row = document.createElement('div');
         row.className = 'scgraph-var-row';
         row.innerHTML = `
-          <input type="text" class="scgraph-var-name" value="${v.name}" placeholder="name">
-          <select class="scgraph-var-type">
-            <option value="number" ${v.type === 'number' ? 'selected' : ''}>number</option>
-            <option value="text" ${v.type === 'text' ? 'selected' : ''}>text</option>
-            <option value="bool" ${v.type === 'bool' ? 'selected' : ''}>bool</option>
+          <input type="text" class="scgraph-var-name${goodName(v.name) ? '' : ' is-bad'}" value="${escHtml(v.name)}" placeholder="name" title="${escHtml(v.name)}" spellcheck="false">
+          <select class="scgraph-var-type" title="Kind of value">
+            <option value="number" ${v.type === 'number' ? 'selected' : ''}>Number</option>
+            <option value="text" ${v.type === 'text' ? 'selected' : ''}>Text</option>
+            <option value="bool" ${v.type === 'bool' ? 'selected' : ''}>Yes/no</option>
           </select>
-          <input type="${v.type === 'number' ? 'number' : 'text'}" class="scgraph-var-value" value="${v.value}">
-          <button class="btn btn-wood btn-xs" title="Delete">&times;</button>
+          <input type="${v.type === 'number' ? 'number' : 'text'}" class="scgraph-var-value" value="${escHtml(v.value)}" title="Value at the start of the game">
+          <button type="button" class="scgraph-var-del" title="Delete this variable" aria-label="Delete">&times;</button>
         `;
 
         row.querySelector('.scgraph-var-name').addEventListener('input', (e) => {
           v.name = e.target.value;
+          e.target.title = v.name;
+          e.target.classList.toggle('is-bad', !goodName(v.name));
           notifyChange(state);
         });
         row.querySelector('.scgraph-var-type').addEventListener('change', (e) => {
@@ -2272,7 +2585,7 @@
           v.value = v.type === 'number' ? parseFloat(e.target.value) || 0 : e.target.value;
           notifyChange(state);
         });
-        row.querySelector('button').addEventListener('click', () => {
+        row.querySelector('.scgraph-var-del').addEventListener('click', () => {
           state.graph.vars.splice(idx, 1);
           renderPanels(state);
           notifyChange(state);
@@ -2281,11 +2594,14 @@
         body.appendChild(row);
       });
 
-      panel.querySelector('.scgraph-vars-header button').addEventListener('click', () => {
+      panel.querySelector('[data-vars-add]').addEventListener('click', () => {
         state.graph.vars.push({ name: 'var' + (state.graph.vars.length + 1), type: 'number', value: 0 });
         renderPanels(state);
         notifyChange(state);
+        const rows = state.container.querySelectorAll('.scgraph-var-name');
+        if (rows.length) { rows[rows.length - 1].focus(); rows[rows.length - 1].select(); }
       });
+      panel.querySelector('[data-vars-close]').addEventListener('click', () => toggleVars(state));
 
       state.container.appendChild(panel);
     }
@@ -2480,6 +2796,16 @@
 
       const eventCode = [];
 
+      // the player of the event, for blocks whose "player" input is not connected
+      const loc = (port) => ctx.locals.get([eventNode.id, port].toString());
+      if (eventNode.type === 'OnAgeUp' || eventNode.type === 'OnUnitDied' || eventNode.type === 'OnResearch') {
+        ctx.implicitPlayer = loc('player');
+      } else if (eventNode.type === 'OnUnitCreated' || eventNode.type === 'OnBuildingDone') {
+        ctx.implicitPlayer = loc('unit') + '.Owner';
+      } else if (eventNode.type === 'OnBuildingButton' || eventNode.type === 'ButtonCondition') {
+        ctx.implicitPlayer = loc('building') + '.Owner';
+      }
+
       if (eventNode.type === 'OnGameStart') {
         eventCode.push('Game.OnStart(function()');
       } else if (eventNode.type === 'OnGameModeStart') {
@@ -2532,6 +2858,13 @@
         eventCode.push(`Game.OnStart(function()`);
         eventCode.push(`${indent}Time.Every(${sec}, function()`);
         ctx.depth++;
+      } else if (eventNode.type === 'OnScenarioStart') {
+        const scen = String((eventNode.values && eventNode.values.scenario) || '').trim();
+        if (!scen) {
+          errors.push({ nodeId: eventNode.id, message: 'Pick the scenario' });
+          return;
+        }
+        eventCode.push(`Game.OnScenario(${luaString(scen)}, function()`);
       } else if (eventNode.type === 'OnMapClick') {
         const xLocal = makeLocal(ctx, eventNode.id, 'x');
         const yLocal = makeLocal(ctx, eventNode.id, 'y');
@@ -2964,11 +3297,14 @@
       lines.push(`for _, ${playerLocal} in ipairs(Game.Players()) do`);
 
       ctx.depth++;
+      const outerPlayer = ctx.implicitPlayer;
+      ctx.implicitPlayer = playerLocal;     // blocks in the loop use the loop's player
       const bodyChain = getFlowChain(ctx.graph, node.id, 'body');
       bodyChain.forEach(nid => {
         const code = generateNodeCode(ctx, nid);
         if (code) lines.push(...code.map(l => ctx.indent + l));
       });
+      ctx.implicitPlayer = outerPlayer;
       ctx.depth--;
 
       lines.push('end');
@@ -3038,6 +3374,9 @@
       if (val === undefined || val === '') {
         const def = NODES[node.type];
         const inputDef = (def.inputs || []).find(p => p.name === portName);
+        if (inputDef && inputDef.type === 'player' && portName === 'player' && ctx.implicitPlayer) {
+          return ctx.implicitPlayer;
+        }
         if (inputDef && inputDef.required) {
           ctx.errors.push({ nodeId: node.id, message: `Input '${portName}' is required` });
           return null;
@@ -3125,6 +3464,15 @@
       const prop = getInputExpr(ctx, node, 'property');
       if (!u || !prop) return null;
       return `${u}.${prop.replace(/"/g, '')}`;
+    }
+
+    if (node.type === 'IsScenario') {
+      const scen = String((node.values && node.values.scenario) || '').trim();
+      if (!scen) {
+        ctx.errors.push({ nodeId: node.id, message: 'Pick the scenario' });
+        return null;
+      }
+      return `Game.IsScenario(${luaString(scen)})`;
     }
 
     if (node.type === 'UnitOwner') {

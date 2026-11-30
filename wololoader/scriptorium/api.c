@@ -26,6 +26,7 @@
 #include "modio.h"
 #include "catalog.h"
 #include "hub.h"
+#include "pack.h"
 #include "../src/json.h"
 #include "../src/datbuild.h"
 #include "gamepath.h"
@@ -144,6 +145,25 @@ static int get_query_param(const char *query, const char *key, char *out, size_t
     return 0;
 }
 
+// Decodes %XX in one path segment (/api/mod/<folder>, /api/icon/<folder>). The UI sends
+// encodeURIComponent(folder), so a mod folder with a space ("Feast Hall", which POST /api/mods
+// makes from a name with a space) arrived as "Feast%20Hall" and was refused as an invalid name.
+// The result still goes through is_valid_folder_name (a decoded '/' or '.' is refused there).
+static const char *decode_path_segment(const char *src, char *out, size_t out_cap) {
+    size_t o = 0;
+    for (size_t i = 0; src[i] && o + 1 < out_cap; i++) {
+        if (src[i] == '%' && isxdigit((unsigned char)src[i + 1]) && isxdigit((unsigned char)src[i + 2])) {
+            char hex[3] = { src[i + 1], src[i + 2], 0 };
+            out[o++] = (char)strtol(hex, NULL, 16);
+            i += 2;
+        } else {
+            out[o++] = src[i];
+        }
+    }
+    out[o] = '\0';
+    return out;
+}
+
 // Validates folder name per API.md: ^[A-Za-z0-9_\- ]+$ (reject .., slashes, empty)
 static int is_valid_folder_name(const char *folder) {
     if (!folder || !folder[0]) return 0;
@@ -225,8 +245,9 @@ static void handle_get_catalog(ServerState *s, HttpResponse *res) {
     for (size_t i = 0; i < cat->unit_count; i++) {
         if (i > 0) buf_puts(&b, ", ");
         char buf[256];
-        snprintf(buf, sizeof(buf), "{\"id\":%d,\"type\":%d,\"class\":%d,\"icon\":%d,\"internal\":",
-                 cat->units[i].id, cat->units[i].type, cat->units[i].class_, cat->units[i].icon);
+        snprintf(buf, sizeof(buf), "{\"id\":%d,\"type\":%d,\"class\":%d,\"icon\":%d,\"size\":[%.2f,%.2f],\"hidden\":%d,\"graphic\":%d,\"internal\":",
+                 cat->units[i].id, cat->units[i].type, cat->units[i].class_, cat->units[i].icon,
+                 (double)cat->units[i].size_x, (double)cat->units[i].size_y, cat->units[i].hide_in_editor, cat->units[i].graphic);
         buf_puts(&b, buf);
         buf_puts_escaped(&b, cat->units[i].internal);
         buf_puts(&b, ",\"name\":");
@@ -242,6 +263,21 @@ static void handle_get_catalog(ServerState *s, HttpResponse *res) {
         buf_puts_escaped(&b, cat->techs[i].internal);
         buf_puts(&b, ",\"name\":");
         buf_puts_escaped(&b, cat->techs[i].name);
+        buf_puts(&b, "}");
+    }
+    // terrains: ids as scenario tiles store them; "texture" is the stem of
+    // resources/_common/terrain/textures/<stem>_00_color.png (case varies on disk), "" when the slot has none.
+    buf_puts(&b, "],\n  \"terrains\": [");
+    for (size_t i = 0; i < cat->terrain_count; i++) {
+        const ScTerrain *t = &cat->terrains[i];
+        if (i > 0) buf_puts(&b, ", ");
+        char buf[160];
+        snprintf(buf, sizeof(buf), "{\"id\":%d,\"enabled\":%d,\"draw_as\":%d,\"colors\":[%d,%d,%d],\"tree\":%d,\"tree_density\":%d,\"name\":",
+                 t->id, t->enabled, t->draw_as, t->colors[0], t->colors[1], t->colors[2], t->tree, t->tree_density);
+        buf_puts(&b, buf);
+        buf_puts_escaped(&b, t->name);
+        buf_puts(&b, ",\"texture\":");
+        buf_puts_escaped(&b, t->texture);
         buf_puts(&b, "}");
     }
     buf_puts(&b, "],\n  \"stats\": [");
@@ -325,6 +361,8 @@ static ULONGLONG file_write_time(const char *path) {
     return t.QuadPart;
 }
 
+static int scenario_ext_ok(const char *name);   // scenarios section below
+
 // GET /api/mods (each mod: folder, name, version, author, enabled, civs, has_icon, modified)
 // WololoaderBase (Wololoader's own feature switches, not a mod to make) is left out unless
 // ?all=1 asks for it. Scriptorium's UI never lists it, so it cannot be opened there.
@@ -356,8 +394,24 @@ static void handle_get_mods(ServerState *s, const HttpRequest *req, HttpResponse
 
                 char *mjson_txt = wl_read_file(mjson_path, NULL);
                 if (mjson_txt) {
-                    WlJsonVal *m_ast = wl_json_parse(mjson_txt, NULL, 0);
+                    char perr[160] = "";
+                    WlJsonVal *m_ast = wl_json_parse(mjson_txt, perr, sizeof perr);
                     free(mjson_txt);
+
+                    if (!m_ast || m_ast->type != WL_JSON_OBJECT) {
+                        // A mod.json that does not parse used to drop the mod from the list without
+                        // a word. List it with "broken" so the UI can say what is wrong; it cannot be
+                        // opened (GET /api/mod fails the same way) but its folder can.
+                        if (!first_mod) buf_puts(&b, ", ");
+                        first_mod = 0;
+                        buf_puts(&b, "{\"folder\":");
+                        buf_puts_escaped(&b, fd.cFileName);
+                        buf_puts(&b, ",\"name\":");
+                        buf_puts_escaped(&b, fd.cFileName);
+                        buf_puts(&b, ",\"version\":\"\",\"author\":\"\",\"enabled\":false,\"civs\":[],\"has_icon\":false,\"broken\":");
+                        buf_puts_escaped(&b, perr[0] ? perr : "mod.json is not a JSON object");
+                        buf_puts(&b, "}");
+                    }
 
                     if (m_ast && m_ast->type == WL_JSON_OBJECT) {
                         if (!first_mod) buf_puts(&b, ", ");
@@ -379,6 +433,52 @@ static void handle_get_mods(ServerState *s, const HttpRequest *req, HttpResponse
                         buf_puts(&b, ",\"enabled\":");
                         int enabled = (v_en && v_en->type == WL_JSON_BOOL) ? v_en->u.bool_val : 1;
                         buf_puts(&b, enabled ? "true" : "false");
+
+                        // What the mod holds, for the mod cards (Scriptorium 0.7.5): description,
+                        // the lengths of the mod.json lists and whether scripts/main.lua, taunts/
+                        // or resources/ (game file overrides) exist. Read-only.
+                        const WlJsonVal *v_desc = wl_json_get(m_ast, "description");
+                        buf_puts(&b, ",\"description\":");
+                        buf_puts_escaped(&b, v_desc && v_desc->type == WL_JSON_STRING ? v_desc->u.str : "");
+                        static const char *const LIST_KEYS[] = { "game_modes", "resources", "settings" };
+                        for (size_t k = 0; k < sizeof LIST_KEYS / sizeof *LIST_KEYS; k++) {
+                            const WlJsonVal *lv = wl_json_get(m_ast, LIST_KEYS[k]);
+                            char kv[64];
+                            snprintf(kv, sizeof kv, ",\"%s\":%u", LIST_KEYS[k],
+                                     (unsigned)(lv && lv->type == WL_JSON_ARRAY ? lv->u.arr.count : 0));
+                            buf_puts(&b, kv);
+                        }
+                        static const char *const PART_PATHS[][2] = {
+                            { "has_scripts", "scripts/main.lua" },
+                            { "has_taunts", "taunts" },
+                            { "has_files", "resources" },
+                        };
+                        for (size_t k = 0; k < sizeof PART_PATHS / sizeof *PART_PATHS; k++) {
+                            char pp[MAX_PATH];
+                            snprintf(pp, sizeof pp, "%s/%s", mod_dir, PART_PATHS[k][1]);
+                            DWORD pa = GetFileAttributesA(pp);
+                            buf_puts(&b, ",\"");
+                            buf_puts(&b, PART_PATHS[k][0]);
+                            buf_puts(&b, pa != INVALID_FILE_ATTRIBUTES ? "\":true" : "\":false");
+                        }
+
+                        // scenario files in <mod>/scenarios (Scriptorium 0.7.5)
+                        {
+                            char sp[MAX_PATH];
+                            snprintf(sp, sizeof sp, "%s/scenarios/*", mod_dir);
+                            WIN32_FIND_DATAA sfd;
+                            HANDLE sh = FindFirstFileA(sp, &sfd);
+                            unsigned n_sc = 0;
+                            if (sh != INVALID_HANDLE_VALUE) {
+                                do {
+                                    if (!(sfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && scenario_ext_ok(sfd.cFileName)) n_sc++;
+                                } while (FindNextFileA(sh, &sfd));
+                                FindClose(sh);
+                            }
+                            char kv[48];
+                            snprintf(kv, sizeof kv, ",\"scenarios\":%u", n_sc);
+                            buf_puts(&b, kv);
+                        }
 
                         // Newest write time of mod.json and civs/*.json (the mod list shows "last changed")
                         ULONGLONG newest = file_write_time(mjson_path);
@@ -1113,6 +1213,76 @@ static void handle_get_mod_tree(ServerState *s, const HttpRequest *req, HttpResp
     free(b.data);
 }
 
+// ---- Sprite Studio (ui/spritestudio.js) -----------------------------------------
+// One graphic record as JSON: {"id","name","slp","frames","angles","mirror","stored_angles",
+// "slp_frames","frame_rate","replay_delay","layer"}. stored_angles = directions in the SLP: the game
+// mirrors the others when mirror != 0 (catalog.h ScGraphic); slp_frames = frames * stored_angles.
+static void sprite_graphic_json(ApiBuf *b, const ScGraphic *g) {
+    int stored = g->angles > 1 && g->mirror != 0 ? g->angles / 2 + 1 : (g->angles > 0 ? g->angles : 1);
+    char tmp[320];
+    snprintf(tmp, sizeof tmp, "{\"id\":%d,\"name\":", g->id);
+    buf_puts(b, tmp);
+    buf_puts_escaped(b, g->name);
+    snprintf(tmp, sizeof tmp, ",\"slp\":%d,\"frames\":%d,\"angles\":%d,\"mirror\":%d,\"stored_angles\":%d,"
+             "\"slp_frames\":%d,\"frame_rate\":%.5f,\"replay_delay\":%.5f,\"layer\":%d}",
+             g->slp, g->frames, g->angles, g->mirror, stored, g->frames * stored,
+             (double)g->frame_rate, (double)g->replay_delay, g->layer);
+    buf_puts(b, tmp);
+}
+
+// GET /api/unit-anims?unit=U[&civ=C] -> { "unit", "civ", "anims": { "<anim>": <graphic> | null } }
+// (anim names as in a civ json "graphics" object; civ 0 = Gaia, the default).
+static void handle_get_unit_anims(ServerState *s, const HttpRequest *req, HttpResponse *res) {
+    char v[32] = "";
+    if (!get_query_param(req->query, "unit", v, sizeof v) || !v[0]) { http_response_error(res, 400, "unit missing"); return; }
+    int unit = atoi(v), civ = 0;
+    if (get_query_param(req->query, "civ", v, sizeof v) && v[0]) civ = atoi(v);
+    int ids[SC_ANIM_COUNT];
+    if (sc_catalog_unit_anims(s->catalog, civ, unit, ids) != 0) { http_response_error(res, 404, "No such unit"); return; }
+    ApiBuf b;
+    buf_init(&b);
+    char tmp[96];
+    snprintf(tmp, sizeof tmp, "{\"unit\":%d,\"civ\":%d,\"anims\":{", unit, civ);
+    buf_puts(&b, tmp);
+    for (int i = 0; i < SC_ANIM_COUNT; i++) {
+        snprintf(tmp, sizeof tmp, "%s\"%s\":", i ? "," : "", SC_ANIM_NAME[i]);
+        buf_puts(&b, tmp);
+        const ScGraphic *g = sc_catalog_graphic(s->catalog, ids[i]);
+        if (g) sprite_graphic_json(&b, g); else buf_puts(&b, "null");
+    }
+    buf_puts(&b, "}}");
+    http_response_set_json(res, 200, b.data);
+    free(b.data);
+}
+
+// GET /api/graphic?id=G -> <graphic>; GET /api/graphic?slp=S -> [<graphic>, ...] every graphic drawing SLP S.
+static void handle_get_graphic(ServerState *s, const HttpRequest *req, HttpResponse *res) {
+    char v[32] = "";
+    ApiBuf b;
+    if (get_query_param(req->query, "id", v, sizeof v) && v[0]) {
+        const ScGraphic *g = sc_catalog_graphic(s->catalog, atoi(v));
+        if (!g) { http_response_error(res, 404, "No such graphic"); return; }
+        buf_init(&b);
+        sprite_graphic_json(&b, g);
+    } else if (get_query_param(req->query, "slp", v, sizeof v) && v[0]) {
+        int slp = atoi(v), n = 0;
+        buf_init(&b);
+        buf_puts(&b, "[");
+        for (size_t i = 0; s->catalog && i < s->catalog->graphic_count; i++) {
+            const ScGraphic *g = &s->catalog->graphics[i];
+            if (g->id < 0 || g->slp != slp) continue;
+            if (n++) buf_puts(&b, ",");
+            sprite_graphic_json(&b, g);
+        }
+        buf_puts(&b, "]");
+    } else {
+        http_response_error(res, 400, "id or slp missing");
+        return;
+    }
+    http_response_set_json(res, 200, b.data);
+    free(b.data);
+}
+
 // GET /api/palette: the game palette (resources/_common/drs/interface/50500.bina, JASC-PAL:
 // "JASC-PAL", "0100", "256", then 256 lines "r g b") as [[r,g,b], ...] for the SLP creator.
 static void handle_get_palette(ServerState *s, HttpResponse *res) {
@@ -1251,6 +1421,405 @@ static void handle_put_settings(ServerState *s, const HttpRequest *req, HttpResp
         http_response_error(res, 500, err);
         return;
     }
+    http_response_set_json(res, 200, "{\"ok\":true}");
+}
+
+// ==========================================================================
+// Scenarios of a mod (0.7.5): <mod>/scenarios/<name>.aoe2scenario (.scx .scx2 .scn), served to
+// the game by src/scenarios.c. Scriptorium lists them, copies one in from the game's own
+// scenario folder (<game>/resources/_common/scenario, where the Scenario Editor saves; that
+// folder is only read, never changed), renames them and moves removed ones to <mod>/.trash/.
+// File names: ASCII letters, digits, space and . _ - ( ) ' , ! + only, a known extension,
+// no device names, max 120 characters (non-ASCII names are left out of the lists: the game's
+// file API is ANSI and the JSON must stay UTF-8).
+// ==========================================================================
+static const char *const SCEN_EXTS[] = { ".aoe2scenario", ".scx", ".scx2", ".scn" };
+
+static int scenario_ext_ok(const char *name) {
+    size_t n = strlen(name);
+    for (size_t i = 0; i < sizeof SCEN_EXTS / sizeof *SCEN_EXTS; i++) {
+        size_t e = strlen(SCEN_EXTS[i]);
+        if (n > e && _stricmp(name + n - e, SCEN_EXTS[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int scenario_name_ok(const char *name) {
+    if (!name || !name[0]) return 0;
+    size_t n = strlen(name);
+    if (n > 120 || name[0] == '.' || name[0] == ' ') return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (!(isalnum(c) || strchr(" ._-()',!+", c))) return 0;   // no '&': the game's text eats it
+    }
+    if (strstr(name, "..")) return 0;
+    if (!scenario_ext_ok(name)) return 0;
+    // Windows device names stay devices with any extension ("nul.scx")
+    size_t stem = strcspn(name, ".");
+    static const char *const DEV[] = { "CON", "PRN", "AUX", "NUL" };
+    for (size_t i = 0; i < 4; i++) if (stem == 3 && _strnicmp(name, DEV[i], 3) == 0) return 0;
+    if (stem == 4 && (_strnicmp(name, "COM", 3) == 0 || _strnicmp(name, "LPT", 3) == 0) && isdigit((unsigned char)name[3])) return 0;
+    return 1;
+}
+
+// [{ "name", "size", "modified" (unix seconds) }] of the scenario files directly in `dir`.
+static void list_scenarios_json(ApiBuf *b, const char *dir) {
+    char pattern[MAX_PATH];
+    snprintf(pattern, sizeof pattern, "%s/*", dir);
+    buf_puts(b, "[");
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    int first = 1, count = 0;
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            if (!scenario_name_ok(fd.cFileName)) continue;
+            if (++count > 2000) break;
+            ULARGE_INTEGER t;
+            t.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+            t.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+            long long unix_s = t.QuadPart ? (long long)((t.QuadPart - 116444736000000000ULL) / 10000000ULL) : 0;
+            unsigned long long size = ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+            char tail[96];
+            if (!first) buf_puts(b, ",");
+            first = 0;
+            buf_puts(b, "{\"name\":");
+            buf_puts_escaped(b, fd.cFileName);
+            snprintf(tail, sizeof tail, ",\"size\":%llu,\"modified\":%lld}", size, unix_s);
+            buf_puts(b, tail);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    buf_puts(b, "]");
+}
+
+// The mod's folder for a scenario request, or 0 (and the error response) when the folder name
+// is bad or the mod does not exist.
+static int scenario_mod_dir(ServerState *s, const char *folder, char *out, size_t cap, HttpResponse *res) {
+    if (!is_valid_folder_name(folder)) {
+        http_response_error(res, 400, "Invalid folder name");
+        return 0;
+    }
+    snprintf(out, cap, "%s/%s", s->mods_dir, folder);
+    DWORD a = GetFileAttributesA(out);
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        http_response_error(res, 404, "Mod not found");
+        return 0;
+    }
+    return 1;
+}
+
+// GET /api/scenarios?folder=F[&game=1]
+static void handle_get_scenarios(ServerState *s, const HttpRequest *req, HttpResponse *res) {
+    char folder[MAX_PATH] = "", game_flag[8] = "";
+    get_query_param(req->query, "folder", folder, sizeof folder);
+    int with_game = get_query_param(req->query, "game", game_flag, sizeof game_flag) && game_flag[0] == '1';
+    char mod_dir[MAX_PATH];
+    if (!scenario_mod_dir(s, folder, mod_dir, sizeof mod_dir, res)) return;
+    char dir[MAX_PATH];
+    ApiBuf b;
+    buf_init(&b);
+    buf_puts(&b, "{\"mod\":");
+    snprintf(dir, sizeof dir, "%s/scenarios", mod_dir);
+    list_scenarios_json(&b, dir);
+    if (with_game) {
+        snprintf(dir, sizeof dir, "%s/resources/_common/scenario", s->game_dir);
+        buf_puts(&b, ",\"game\":");
+        list_scenarios_json(&b, dir);
+    }
+    buf_puts(&b, "}");
+    http_response_set_json(res, 200, b.data);
+    free(b.data);
+}
+
+// GET /api/scenario-file?folder=F&name=N[&game=1][&part=meta]  -> raw bytes
+// PUT /api/scenario-file?folder=F&name=N[&part=meta]            <- raw bytes (atomic write)
+// The scenario editor reads and writes whole scenario files (binary, ui/scnformat.js) here, because
+// /api/file only takes [A-Za-z0-9_.- ] names and scenario names may also hold ()',!+ (scenario_name_ok).
+// part=meta is the editor's sidecar "<name>.wl.json" next to the scenario (Wololoader-only data: Lua
+// hooks, notes); it does not end in a scenario extension, so neither listings nor the game see it.
+// game=1 (GET only) reads <game>/resources/_common/scenario/N: the editor opens the game's scenarios
+// read-only and saves into the mod.
+static void handle_scenario_file(ServerState *s, const HttpRequest *req, HttpResponse *res, int put) {
+    char folder[MAX_PATH] = "", name[256] = "", part[16] = "", game_flag[8] = "";
+    get_query_param(req->query, "folder", folder, sizeof folder);
+    get_query_param(req->query, "name", name, sizeof name);
+    get_query_param(req->query, "part", part, sizeof part);
+    int from_game = get_query_param(req->query, "game", game_flag, sizeof game_flag) && game_flag[0] == '1';
+    int meta = strcmp(part, "meta") == 0;
+    if (!scenario_name_ok(name)) { http_response_error(res, 400, "Invalid scenario file name"); return; }
+    char mod_dir[MAX_PATH], path[MAX_PATH];
+    if (!scenario_mod_dir(s, folder, mod_dir, sizeof mod_dir, res)) return;
+    if (from_game && !put && !meta)
+        snprintf(path, sizeof path, "%s/resources/_common/scenario/%s", s->game_dir, name);
+    else
+        snprintf(path, sizeof path, "%s/scenarios/%s%s", mod_dir, name, meta ? ".wl.json" : "");
+    if (put) {
+        if (from_game) { http_response_error(res, 400, "The game's scenario folder is read-only here"); return; }
+        if (req->content_length > 20 * 1024 * 1024) { http_response_error(res, 413, "File exceeds 20 MB"); return; }
+        char dir[MAX_PATH];
+        snprintf(dir, sizeof dir, "%s/scenarios", mod_dir);
+        CreateDirectoryA(dir, NULL);
+        char err[256];
+        if (modio_atomic_write_file(path, req->body ? req->body : "", req->content_length, err, sizeof err) != 0) {
+            http_response_error(res, 500, err);
+            return;
+        }
+        http_response_set_json(res, 200, "{\"ok\":true}");
+        return;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) { http_response_error(res, 404, "File not found"); return; }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0 || sz > 20 * 1024 * 1024) { fclose(f); http_response_error(res, 500, "File too large"); return; }
+    char *data = malloc((size_t)sz + 1);
+    if (!data) { fclose(f); http_response_error(res, 500, "Out of memory"); return; }
+    size_t got = fread(data, 1, (size_t)sz, f);
+    fclose(f);
+    http_response_free(res);
+    res->status_code     = 200;
+    res->status_text     = "OK";
+    res->content_type    = "application/octet-stream";
+    res->body            = data;
+    res->body_len        = got;
+    res->is_dynamic_body = 1;
+}
+
+// GET /api/mod-civs -> [{ id, base, name, mod }]: the custom civilizations of the enabled mods as the game
+// numbered them at its last start (<game>/wololoader/cache/civs.txt, written by the DLL's autobuild:
+// id \t base civ \t name \t mod folder \t civ file [\t unique techs]). Empty before the game ran once.
+static void handle_get_mod_civs(ServerState *s, HttpResponse *res) {
+    char path[MAX_PATH];
+    snprintf(path, sizeof path, "%s/wololoader/cache/civs.txt", s->game_dir);
+    ApiBuf b;
+    buf_init(&b);
+    buf_puts(&b, "[");
+    FILE *f = fopen(path, "rb");
+    int first = 1;
+    if (f) {
+        char line[512];
+        while (fgets(line, sizeof line, f)) {
+            char *col[6] = { 0 };
+            int n = 0;
+            char *p = line;
+            line[strcspn(line, "\r\n")] = 0;
+            while (n < 6) { col[n++] = p; p = strchr(p, '\t'); if (!p) break; *p++ = 0; }
+            if (n < 4 || atoi(col[0]) < 35) continue;
+            char head[64];
+            snprintf(head, sizeof head, "%s{\"id\":%d,\"base\":%d,\"name\":", first ? "" : ",", atoi(col[0]), atoi(col[1]));
+            buf_puts(&b, head);
+            buf_puts_escaped(&b, col[2]);
+            buf_puts(&b, ",\"mod\":");
+            buf_puts_escaped(&b, col[3]);
+            buf_puts(&b, "}");
+            first = 0;
+        }
+        fclose(f);
+    }
+    buf_puts(&b, "]");
+    http_response_set_json(res, 200, b.data);
+    free(b.data);
+}
+
+// ---- Campaigns (<mod>/campaigns; the DLL serves that folder as resources\_common\campaign, files.c) ----
+// A path under <mod>/campaigns: one or two segments ("Name.aoe2campaign", "Name/background.jpg"), each with
+// the scenario name characters, the last one ending in a campaign file type, the map-screen JSON, the
+// builder's project file or a picture.
+static int campaign_path_ok(const char *path) {
+    if (!path || !path[0] || strlen(path) > 200 || strstr(path, "..")) return 0;
+    int segs = 1;
+    for (const char *c = path; *c; c++) {
+        unsigned char ch = (unsigned char)*c;
+        if (ch == '/') { if (c == path || c[1] == 0 || c[1] == '/') return 0; segs++; continue; }
+        if (!(isalnum(ch) || strchr(" ._-()',!+", ch))) return 0;
+    }
+    if (segs > 2 || path[0] == '.' || path[0] == ' ') return 0;
+    static const char *const EXT[] = { ".aoe2campaign", ".json", ".wlcamp", ".png", ".jpg", ".jpeg" };
+    size_t n = strlen(path);
+    for (size_t i = 0; i < sizeof EXT / sizeof *EXT; i++) {
+        size_t e = strlen(EXT[i]);
+        if (n > e && _stricmp(path + n - e, EXT[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+// GET /api/campaigns?folder=F -> { "campaigns": [{ name, size, modified }] } (.aoe2campaign in <mod>/campaigns)
+static void handle_get_campaigns(ServerState *s, const HttpRequest *req, HttpResponse *res) {
+    char folder[MAX_PATH] = "", mod_dir[MAX_PATH], dir[MAX_PATH], pattern[MAX_PATH];
+    get_query_param(req->query, "folder", folder, sizeof folder);
+    if (!scenario_mod_dir(s, folder, mod_dir, sizeof mod_dir, res)) return;
+    snprintf(dir, sizeof dir, "%s/campaigns", mod_dir);
+    snprintf(pattern, sizeof pattern, "%s/*.aoe2campaign", dir);
+    ApiBuf b;
+    buf_init(&b);
+    buf_puts(&b, "{\"campaigns\":[");
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    int first = 1, count = 0;
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || !campaign_path_ok(fd.cFileName)) continue;
+            if (++count > 500) break;
+            ULARGE_INTEGER t;
+            t.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+            t.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+            long long unix_s = t.QuadPart ? (long long)((t.QuadPart - 116444736000000000ULL) / 10000000ULL) : 0;
+            char tail[96];
+            if (!first) buf_puts(&b, ",");
+            first = 0;
+            buf_puts(&b, "{\"name\":");
+            buf_puts_escaped(&b, fd.cFileName);
+            snprintf(tail, sizeof tail, ",\"size\":%lu,\"modified\":%lld}", (unsigned long)fd.nFileSizeLow, unix_s);
+            buf_puts(&b, tail);
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    buf_puts(&b, "]}");
+    http_response_set_json(res, 200, b.data);
+    free(b.data);
+}
+
+// GET / PUT /api/campaign-file?folder=F&path=P (raw bytes; PUT is an atomic write, folders made as needed)
+static void handle_campaign_file(ServerState *s, const HttpRequest *req, HttpResponse *res, int put) {
+    char folder[MAX_PATH] = "", rel[256] = "", mod_dir[MAX_PATH], path[MAX_PATH];
+    get_query_param(req->query, "folder", folder, sizeof folder);
+    get_query_param(req->query, "path", rel, sizeof rel);
+    if (!campaign_path_ok(rel)) { http_response_error(res, 400, "Invalid campaign file path"); return; }
+    if (!scenario_mod_dir(s, folder, mod_dir, sizeof mod_dir, res)) return;
+    snprintf(path, sizeof path, "%s/campaigns/%s", mod_dir, rel);
+    if (put) {
+        if (req->content_length > 20 * 1024 * 1024) { http_response_error(res, 413, "File exceeds 20 MB"); return; }
+        make_parent_dirs(path);
+        char err[256];
+        if (modio_atomic_write_file(path, req->body ? req->body : "", req->content_length, err, sizeof err) != 0) {
+            http_response_error(res, 500, err);
+            return;
+        }
+        http_response_set_json(res, 200, "{\"ok\":true}");
+        return;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) { http_response_error(res, 404, "File not found"); return; }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0 || sz > 20 * 1024 * 1024) { fclose(f); http_response_error(res, 500, "File too large"); return; }
+    char *data = malloc((size_t)sz + 1);
+    if (!data) { fclose(f); http_response_error(res, 500, "Out of memory"); return; }
+    size_t got = fread(data, 1, (size_t)sz, f);
+    fclose(f);
+    http_response_free(res);
+    res->status_code     = 200;
+    res->status_text     = "OK";
+    res->content_type    = "application/octet-stream";
+    res->body            = data;
+    res->body_len        = got;
+    res->is_dynamic_body = 1;
+}
+
+// POST /api/campaigns/remove { folder, name }: moves "<name>.aoe2campaign" and its "<stem>.json" /
+// "<stem>.wlcamp" to <mod>/.trash (never deletes).
+static void handle_remove_campaign(ServerState *s, const HttpRequest *req, HttpResponse *res) {
+    char err[256] = "";
+    WlJsonVal *body = wl_json_parse(req->body ? req->body : "", err, sizeof err);
+    if (!body || body->type != WL_JSON_OBJECT) { wl_json_free(body); http_response_error(res, 400, "Invalid JSON body"); return; }
+    const char *folder = wl_json_str(wl_json_get(body, "folder"), "");
+    const char *name = wl_json_str(wl_json_get(body, "name"), "");
+    char mod_dir[MAX_PATH];
+    if (!campaign_path_ok(name) || strchr(name, '/')) { wl_json_free(body); http_response_error(res, 400, "Invalid campaign name"); return; }
+    if (!scenario_mod_dir(s, folder, mod_dir, sizeof mod_dir, res)) { wl_json_free(body); return; }
+    char stem[200];
+    snprintf(stem, sizeof stem, "%s", name);
+    char *dot = strrchr(stem, '.');
+    if (dot) *dot = 0;
+    char trash[MAX_PATH];
+    snprintf(trash, sizeof trash, "%s/.trash", mod_dir);
+    CreateDirectoryA(trash, NULL);
+    static const char *const SFX[] = { ".aoe2campaign", ".json", ".wlcamp" };
+    int moved = 0;
+    for (int i = 0; i < 3; i++) {
+        char a[MAX_PATH], dst[MAX_PATH];
+        snprintf(a, sizeof a, "%s/campaigns/%s%s", mod_dir, stem, SFX[i]);
+        if (GetFileAttributesA(a) == INVALID_FILE_ATTRIBUTES) continue;
+        snprintf(dst, sizeof dst, "%s/%s%s", trash, stem, SFX[i]);
+        for (int k = 2; GetFileAttributesA(dst) != INVALID_FILE_ATTRIBUTES && k < 100; k++)
+            snprintf(dst, sizeof dst, "%s/%d %s%s", trash, k, stem, SFX[i]);
+        if (MoveFileA(a, dst)) moved++;
+    }
+    wl_json_free(body);
+    if (!moved) { http_response_error(res, 404, "Campaign not found"); return; }
+    http_response_set_json(res, 200, "{\"ok\":true}");
+}
+
+// Moves the editor's sidecar "<name>.wl.json" along with its scenario (rename / remove), if there is one.
+static void move_scenario_meta(const char *from_path, const char *to_path) {
+    char a[MAX_PATH], b[MAX_PATH];
+    snprintf(a, sizeof a, "%s.wl.json", from_path);
+    snprintf(b, sizeof b, "%s.wl.json", to_path);
+    if (GetFileAttributesA(a) != INVALID_FILE_ATTRIBUTES) MoveFileExA(a, b, MOVEFILE_REPLACE_EXISTING);
+}
+
+// POST /api/scenarios/import { folder, name, overwrite? }: copies the game's file into the mod.
+// POST /api/scenarios/rename { folder, from, to }
+// POST /api/scenarios/remove { folder, name }: moves the file to <mod>/.trash/
+static void handle_post_scenarios(ServerState *s, const HttpRequest *req, HttpResponse *res, const char *what) {
+    char err[256] = "";
+    WlJsonVal *body = wl_json_parse(req->body ? req->body : "", err, sizeof err);
+    if (!body || body->type != WL_JSON_OBJECT) {
+        wl_json_free(body);
+        http_response_error(res, 400, "Invalid JSON body");
+        return;
+    }
+    const char *folder = wl_json_str(wl_json_get(body, "folder"), "");
+    char mod_dir[MAX_PATH];
+    if (!scenario_mod_dir(s, folder, mod_dir, sizeof mod_dir, res)) { wl_json_free(body); return; }
+    char scen_dir[MAX_PATH];
+    snprintf(scen_dir, sizeof scen_dir, "%s/scenarios", mod_dir);
+
+    if (strcmp(what, "import") == 0) {
+        const char *name = wl_json_str(wl_json_get(body, "name"), "");
+        const WlJsonVal *ov = wl_json_get(body, "overwrite");
+        int overwrite = ov && ov->type == WL_JSON_BOOL && ov->u.bool_val;
+        if (!scenario_name_ok(name)) { wl_json_free(body); http_response_error(res, 400, "Invalid scenario file name"); return; }
+        char src[MAX_PATH], dst[MAX_PATH];
+        snprintf(src, sizeof src, "%s/resources/_common/scenario/%s", s->game_dir, name);
+        snprintf(dst, sizeof dst, "%s/%s", scen_dir, name);
+        if (GetFileAttributesA(src) == INVALID_FILE_ATTRIBUTES) { wl_json_free(body); http_response_error(res, 404, "No such scenario in the game's scenario folder"); return; }
+        if (!overwrite && GetFileAttributesA(dst) != INVALID_FILE_ATTRIBUTES) { wl_json_free(body); http_response_error(res, 409, "The mod already has a scenario of that name"); return; }
+        CreateDirectoryA(scen_dir, NULL);
+        if (!CopyFileA(src, dst, FALSE)) { wl_json_free(body); http_response_error(res, 500, "Could not copy the scenario"); return; }
+    } else if (strcmp(what, "rename") == 0) {
+        const char *from = wl_json_str(wl_json_get(body, "from"), "");
+        const char *to = wl_json_str(wl_json_get(body, "to"), "");
+        if (!scenario_name_ok(from) || !scenario_name_ok(to)) { wl_json_free(body); http_response_error(res, 400, "Invalid scenario file name"); return; }
+        char a[MAX_PATH], b2[MAX_PATH];
+        snprintf(a, sizeof a, "%s/%s", scen_dir, from);
+        snprintf(b2, sizeof b2, "%s/%s", scen_dir, to);
+        if (GetFileAttributesA(a) == INVALID_FILE_ATTRIBUTES) { wl_json_free(body); http_response_error(res, 404, "Scenario not found"); return; }
+        if (_stricmp(from, to) != 0 && GetFileAttributesA(b2) != INVALID_FILE_ATTRIBUTES) { wl_json_free(body); http_response_error(res, 409, "A scenario of that name exists"); return; }
+        if (!MoveFileA(a, b2)) { wl_json_free(body); http_response_error(res, 500, "Could not rename the scenario"); return; }
+        move_scenario_meta(a, b2);
+    } else if (strcmp(what, "remove") == 0) {
+        const char *name = wl_json_str(wl_json_get(body, "name"), "");
+        if (!scenario_name_ok(name)) { wl_json_free(body); http_response_error(res, 400, "Invalid scenario file name"); return; }
+        char a[MAX_PATH], trash[MAX_PATH], dst[MAX_PATH];
+        snprintf(a, sizeof a, "%s/%s", scen_dir, name);
+        if (GetFileAttributesA(a) == INVALID_FILE_ATTRIBUTES) { wl_json_free(body); http_response_error(res, 404, "Scenario not found"); return; }
+        snprintf(trash, sizeof trash, "%s/.trash", mod_dir);
+        CreateDirectoryA(trash, NULL);
+        snprintf(dst, sizeof dst, "%s/%s", trash, name);
+        for (int k = 2; GetFileAttributesA(dst) != INVALID_FILE_ATTRIBUTES && k < 100; k++)
+            snprintf(dst, sizeof dst, "%s/%d %s", trash, k, name);
+        if (!MoveFileA(a, dst)) { wl_json_free(body); http_response_error(res, 500, "Could not move the scenario to .trash"); return; }
+        move_scenario_meta(a, dst);
+    } else {
+        wl_json_free(body);
+        http_response_error(res, 404, "Not Found");
+        return;
+    }
+    wl_json_free(body);
     http_response_set_json(res, 200, "{\"ok\":true}");
 }
 
@@ -1554,6 +2123,52 @@ static void handle_post_testit(ServerState *s, const HttpRequest *req, HttpRespo
     }
     buf_puts(&ab, ",\n  \"cheats\": ");
     buf_puts(&ab, cheats ? "true" : "false");
+    // Optional "game_mode": a custom mode key of a mod (src/autostart.c looks it up with
+    // wl_gamemode_id_by_key) or a vanilla mode number 0..11. Keys are passed on only when they
+    // look like mod.json mode ids (letters, digits, '_'); anything else is left out.
+    {
+        const WlJsonVal *v_gm = wl_json_get(body, "game_mode");
+        if (v_gm && v_gm->type == WL_JSON_NUMBER && v_gm->u.num.ival >= 0 && v_gm->u.num.ival <= 11) {
+            char num[48];
+            snprintf(num, sizeof(num), ",\n  \"game_mode\": %d", (int)v_gm->u.num.ival);
+            buf_puts(&ab, num);
+        } else if (v_gm && v_gm->type == WL_JSON_STRING && v_gm->u.str[0] && strlen(v_gm->u.str) <= 48) {
+            int ok_key = 1;
+            for (const char *p = v_gm->u.str; *p; p++) {
+                if (!(isalnum((unsigned char)*p) || *p == '_')) { ok_key = 0; break; }
+            }
+            if (ok_key) {
+                buf_puts(&ab, ",\n  \"game_mode\": ");
+                buf_puts_escaped(&ab, v_gm->u.str);
+            }
+        }
+    }
+    // Optional "scenario": a scenario file of this mod (name with or without extension). It is
+    // written as "Mod/File.ext" (src/autostart.c, wl_scenario_resolve); a name that is not a
+    // file in <mod>/scenarios is refused, so autostart never names something the mod lacks.
+    {
+        const char *sc = wl_json_str(wl_json_get(body, "scenario"), NULL);
+        if (sc && sc[0]) {
+            char file[MAX_PATH] = "", cand[MAX_PATH], p[MAX_PATH * 2];
+            for (int pass = 0; pass <= (int)(sizeof SCEN_EXTS / sizeof *SCEN_EXTS) && !file[0]; pass++) {
+                if (pass == 0) snprintf(cand, sizeof cand, "%s", sc);
+                else snprintf(cand, sizeof cand, "%s%s", sc, SCEN_EXTS[pass - 1]);
+                if (!scenario_name_ok(cand)) continue;
+                snprintf(p, sizeof p, "%s/%s/scenarios/%s", s->mods_dir, mod_folder, cand);
+                if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) snprintf(file, sizeof file, "%s", cand);
+            }
+            if (!file[0]) {
+                free(ab.data);
+                wl_json_free(body);
+                http_response_error(res, 404, "Scenario not found in this mod's scenarios folder");
+                return;
+            }
+            char spec[MAX_PATH * 2];
+            snprintf(spec, sizeof spec, "%s/%s", mod_folder, file);
+            buf_puts(&ab, ",\n  \"scenario\": ");
+            buf_puts_escaped(&ab, spec);
+        }
+    }
     buf_puts(&ab, "\n}\n");
 
     int wrc = modio_atomic_write_file(as_path, ab.data, ab.len, err, sizeof(err));
@@ -1620,21 +2235,46 @@ void api_handle_request(ServerState *s, const HttpRequest *req, HttpResponse *re
     } else if (strcmp(req->path, "/api/mods") == 0 && strcmp(req->method, "GET") == 0) {
         handle_get_mods(s, req, res);
     } else if (strncmp(req->path, "/api/mod/", 9) == 0 && strcmp(req->method, "GET") == 0) {
-        handle_get_mod_detail(s, req->path + 9, res);
+        char seg[MAX_PATH];
+        handle_get_mod_detail(s, decode_path_segment(req->path + 9, seg, sizeof seg), res);
     } else if (strncmp(req->path, "/api/mod/", 9) == 0 && strcmp(req->method, "PUT") == 0) {
-        handle_put_mod(s, req->path + 9, req, res);
+        char seg[MAX_PATH];
+        handle_put_mod(s, decode_path_segment(req->path + 9, seg, sizeof seg), req, res);
     } else if (strcmp(req->path, "/api/mods") == 0 && strcmp(req->method, "POST") == 0) {
         handle_post_mods(s, req, res);
     } else if (strcmp(req->path, "/api/validate") == 0 && strcmp(req->method, "POST") == 0) {
         handle_post_validate(s, req, res);
     } else if (strncmp(req->path, "/api/icon/", 10) == 0 && strcmp(req->method, "GET") == 0) {
-        handle_get_icon(s, req->path + 10, res);
+        char seg[MAX_PATH];
+        handle_get_icon(s, decode_path_segment(req->path + 10, seg, sizeof seg), res);
     } else if (strcmp(req->path, "/api/upload") == 0 && strcmp(req->method, "POST") == 0) {
         handle_post_upload(s, req, res);
     } else if (strcmp(req->path, "/api/open-folder") == 0 && strcmp(req->method, "POST") == 0) {
         handle_post_open_folder(s, req, res);
     } else if (strcmp(req->path, "/api/testit") == 0 && strcmp(req->method, "POST") == 0) {
         handle_post_testit(s, req, res);
+    } else if (strcmp(req->path, "/api/scenarios") == 0 && strcmp(req->method, "GET") == 0) {
+        handle_get_scenarios(s, req, res);
+    } else if (strcmp(req->path, "/api/mod-civs") == 0 && strcmp(req->method, "GET") == 0) {
+        handle_get_mod_civs(s, res);
+    } else if (strcmp(req->path, "/api/campaigns") == 0 && strcmp(req->method, "GET") == 0) {
+        handle_get_campaigns(s, req, res);
+    } else if (strcmp(req->path, "/api/campaign-file") == 0 && (strcmp(req->method, "GET") == 0 || strcmp(req->method, "PUT") == 0)) {
+        handle_campaign_file(s, req, res, strcmp(req->method, "PUT") == 0);
+    } else if (strcmp(req->path, "/api/campaigns/remove") == 0 && strcmp(req->method, "POST") == 0) {
+        handle_remove_campaign(s, req, res);
+    } else if (strcmp(req->path, "/api/scenario-file") == 0 && (strcmp(req->method, "GET") == 0 || strcmp(req->method, "PUT") == 0)) {
+        handle_scenario_file(s, req, res, strcmp(req->method, "PUT") == 0);
+    } else if (strcmp(req->path, "/api/scenarios/import") == 0 && strcmp(req->method, "POST") == 0) {
+        handle_post_scenarios(s, req, res, "import");
+    } else if (strcmp(req->path, "/api/scenarios/rename") == 0 && strcmp(req->method, "POST") == 0) {
+        handle_post_scenarios(s, req, res, "rename");
+    } else if (strcmp(req->path, "/api/scenarios/remove") == 0 && strcmp(req->method, "POST") == 0) {
+        handle_post_scenarios(s, req, res, "remove");
+    } else if (strcmp(req->path, "/api/unit-anims") == 0 && strcmp(req->method, "GET") == 0) {
+        handle_get_unit_anims(s, req, res);
+    } else if (strcmp(req->path, "/api/graphic") == 0 && strcmp(req->method, "GET") == 0) {
+        handle_get_graphic(s, req, res);
     } else if (strcmp(req->path, "/api/palette") == 0 && strcmp(req->method, "GET") == 0) {
         handle_get_palette(s, res);
     } else if (strcmp(req->path, "/api/game-file") == 0 && strcmp(req->method, "GET") == 0) {
@@ -1663,6 +2303,14 @@ void api_handle_request(ServerState *s, const HttpRequest *req, HttpResponse *re
         hub_handle_install(s, req, res);
     } else if (strcmp(req->path, "/api/hub/uninstall") == 0 && strcmp(req->method, "POST") == 0) {
         hub_handle_uninstall(s, req, res);
+    } else if (strcmp(req->path, "/api/pack/encode") == 0 && strcmp(req->method, "POST") == 0) {
+        pack_handle_encode(s, req, res);
+    } else if (strcmp(req->path, "/api/pack/decode") == 0 && strcmp(req->method, "POST") == 0) {
+        pack_handle_decode(s, req, res);
+    } else if (strcmp(req->path, "/api/pack/save") == 0 && strcmp(req->method, "POST") == 0) {
+        pack_handle_save(s, req, res);
+    } else if (strcmp(req->path, "/api/pack/open-folder") == 0 && strcmp(req->method, "POST") == 0) {
+        pack_handle_open_folder(s, req, res);
     } else if (strcmp(req->path, "/api/ping") == 0 && strcmp(req->method, "POST") == 0) {
         launcher_notify_ping();
         http_response_set_json(res, 200, "{\"ok\":true}");

@@ -1,8 +1,8 @@
 {
   "name": "Last Stand",
-  "version": "2.5",
+  "version": "3.0",
   "author": "Wololoader",
-  "description": "Co-op zombies-style survival mode. Every player, computer players included, defends one shared Castle against the Horde: endless rounds of Gaia raiders that spawn all around your bases and march on your buildings. Earn Points from kills and survived rounds, then spend them at the Castle on Mystery Boxes, perks (Juggernaut, Speed Cola, Pack-a-Punch), mercenaries, towers and supplies.",
+  "description": "Co-op zombies-style survival mode. Every player, computer players included, defends one shared Castle against the Horde: endless rounds of raiders that come from the map edge and march on your buildings: themed waves (cavalry raids, archer volleys, siege pushes, civ warbands with unique units, crusades, elephant stampedes) and boss rounds led by named champions, each round against the clock. Earn Points from kills and survived rounds, then spend them at the Castle on Mystery Boxes, perks (Juggernaut, Speed Cola, Pack-a-Punch), mercenaries, fortifications and supplies. When the defence breaks, the King sends a relief force.",
   "enabled": true,
   "resources": [
     {
@@ -23,7 +23,7 @@
       "max": 0,
       "show": true,
       "game_mode": "last_stand",
-      "description": "Seconds until the next round of the Horde starts (0 while a round is being fought)."
+      "description": "Seconds until the next round of the Horde starts (0 while a round is being fought; the round's time limit is shown in the counter at the top right)."
     },
     {
       "id": "glory",
@@ -33,7 +33,7 @@
       "max": 0,
       "show": true,
       "game_mode": "last_stand",
-      "description": "+10 for every Horde kill, +50 for every round survived. Spend them at the Castle: Mystery Box, perks, mercenaries, towers, supplies."
+      "description": "+10 for every Horde kill (more in later rounds, +50 for a champion), +50 for every round survived in time. Spend them at the Castle: Mystery Box, perks, mercenaries, fortifications, supplies."
     },
     {
       "id": "ls_state",
@@ -61,7 +61,99 @@
       "start": 0,
       "max": 0,
       "show": false,
+      "hidden": true,
+      "game_mode": "last_stand",
       "description": "Internal: the last round the Castle's map vision lasts (-1 = whole game)."
+    },
+    {
+      "id": "ls_kills",
+      "name": "Last Stand kills",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "last_stand",
+      "description": "Internal: Horde units this player killed (statistics; a kill goes to the player nearest to the fallen unit)."
+    },
+    {
+      "id": "ls_spent",
+      "name": "Last Stand Points spent",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "last_stand",
+      "description": "Internal: Points this player spent at the Castle (statistics)."
+    },
+    {
+      "id": "ls_items",
+      "name": "Last Stand items bought",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "last_stand",
+      "description": "Internal: Castle items this player bought (statistics)."
+    },
+    {
+      "id": "ls_missed",
+      "name": "Last Stand rounds lost",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "last_stand",
+      "description": "Internal: rounds lost to the round time limit (host player, statistics)."
+    },
+    {
+      "id": "ls_longest",
+      "name": "Last Stand longest round",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "last_stand",
+      "description": "Internal: the longest round in seconds (host player, statistics)."
+    },
+    {
+      "id": "ls_bosses",
+      "name": "Last Stand champions killed",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "last_stand",
+      "description": "Internal: champions killed (host player, statistics)."
+    },
+    {
+      "id": "ls_elapsed",
+      "name": "Last Stand round time",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "last_stand",
+      "description": "Internal: seconds the running round has lasted, for the round timer of a saved game (host player)."
+    },
+    {
+      "id": "ls_rescues",
+      "name": "Last Stand rescues",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "last_stand",
+      "description": "Internal: relief forces the King sent this game (host player, statistics)."
+    },
+    {
+      "id": "ls_rescue_at",
+      "name": "Last Stand last rescue",
+      "start": 0,
+      "max": 0,
+      "show": false,
+      "hidden": true,
+      "game_mode": "last_stand",
+      "description": "Internal: the round of the last relief force (host player, for the rescue cooldown of a saved game)."
     }
   ],
   "game_modes": [
@@ -72,6 +164,7 @@
       "script_event": true,
       "teams": "all",
       "enemy_player": true,
+      "enemy_start": false,
       "map": {
         "base": "arena",
         "min_size": "normal",
@@ -99,6 +192,18 @@
       "max": 120,
       "step": 5,
       "default": 20
+    },
+    {
+      "id": "round_time",
+      "name": "Round time limit",
+      "type": "choice",
+      "choices": [
+        "Off",
+        "Short",
+        "Normal",
+        "Long"
+      ],
+      "default": "Normal"
     },
     {
       "id": "grace_seconds",
@@ -141,6 +246,26 @@
         "Imperial"
       ],
       "default": "Feudal"
+    },
+    {
+      "id": "early_help",
+      "name": "Early help (free soldiers and settlers in rounds 1-4)",
+      "type": "choice",
+      "choices": [
+        "On",
+        "Off"
+      ],
+      "default": "On"
+    },
+    {
+      "id": "rescue",
+      "name": "Rescue (a relief force when the defence breaks, at most 3 per game)",
+      "type": "choice",
+      "choices": [
+        "On",
+        "Off"
+      ],
+      "default": "On"
     }
   ]
 }

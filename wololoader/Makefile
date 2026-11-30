@@ -1,7 +1,7 @@
 CC      = i686-w64-mingw32-gcc
 CFLAGS  = -O2 -Wall -Wextra -Wno-format-truncation -std=c11 -static-libgcc
-LDFLAGS = -shared -static -Wl,--enable-stdcall-fixup -Wl,--kill-at -lshell32 -lgdi32 -luser32 -lole32 -lwindowscodecs -luuid -lwinhttp
-SRC     = src/main.c src/log.c src/mods.c src/hook.c src/menu.c src/changelog.c src/mdtext.c src/autostart.c src/civs.c src/gamemodes.c src/files.c src/crash.c src/shell.c src/ui_mods.c src/modsettings.c src/ui_hub.c src/hubcore.c src/iconcache.c src/datbuild.c src/json.c src/zlib_game.c src/autobuild.c src/popcap.c src/overflow.c src/selpanel.c src/mpguard.c src/mpcheck.c src/noworkshop.c src/loadscreen.c src/borderless.c src/script.c src/luagame.c src/basemod.c src/lobby.c src/monk.c src/gameapi.c src/counter.c src/formtab.c src/gamecmd.c src/uikit.c src/resources.c src/resbar.c src/buildpage.c src/iconmerge.c src/taunts.c src/history.c src/victory.c src/hotreload.c src/proxy_version.S
+LDFLAGS = -shared -static -Wl,--enable-stdcall-fixup -Wl,--kill-at -lshell32 -lgdi32 -luser32 -lole32 -lwindowscodecs -luuid -lwinhttp -lwinmm
+SRC     = src/fastq.c src/cmdq.c src/acheck.c src/anticheat.c src/main.c src/log.c src/mods.c src/hook.c src/menu.c src/changelog.c src/mdtext.c src/autostart.c src/civs.c src/gamemodes.c src/files.c src/crash.c src/shell.c src/ui_mods.c src/uiart.c src/uilook.c src/modsettings.c src/ui_hub.c src/hubcore.c src/modlist.c src/modsync.c src/ui_sync.c src/iconcache.c src/datbuild.c src/json.c src/zlib_game.c src/autobuild.c src/popcap.c src/overflow.c src/selpanel.c src/mpcheck.c src/noworkshop.c src/loadscreen.c src/borderless.c src/script.c src/luagame.c src/basemod.c src/lobby.c src/monk.c src/gameapi.c src/counter.c src/formtab.c src/gamecmd.c src/uikit.c src/resources.c src/resbar.c src/buildpage.c src/iconmerge.c src/taunts.c src/history.c src/victory.c src/modestats.c src/ui_stats.c src/uniticon.c src/hotreload.c src/scenarios.c src/zoom.c src/orders.c src/savestate.c src/savegame.c src/proxy_version.S
 
 # Embedded Lua 5.4 (third_party/lua, unmodified). Only the core and the safe
 # libraries: no lua.c/luac.c, no linit.c (script.c opens libs itself), no
@@ -30,7 +30,7 @@ GAME   ?= $(HOME)/.steam/steam/steamapps/common/Age2HD
 # Scriptorium v2 (mod creator HTTP server & launcher) sources and flags
 SC_CATALOG_SRC = $(if $(wildcard scriptorium/catalog.c),scriptorium/catalog.c,scriptorium/catalog_stub.c)
 SC_SRC  = scriptorium/main.c scriptorium/server.c scriptorium/api.c scriptorium/launcher.c \
-          scriptorium/sc_zlib.c scriptorium/modio.c scriptorium/hub.c src/hubcore.c \
+          scriptorium/sc_zlib.c scriptorium/modio.c scriptorium/hub.c scriptorium/pack.c src/hubcore.c src/modlist.c \
           $(SC_CATALOG_SRC) scriptorium/gamepath.c src/json.c src/datbuild.c
 SC_CFLAGS  = -O2 -Wall -Wextra -Wno-format-truncation -std=c11 -static-libgcc -Iscriptorium -Ibuild -Isrc
 SC_LDFLAGS = -mwindows -static -lws2_32 -lshell32 -lwinhttp
@@ -48,11 +48,11 @@ build/kind.$(BUILD_KIND):
 	rm -f build/kind.*
 	touch $@
 
-build/version.dll: build/kind.$(BUILD_KIND) $(SRC) $(LUA_OBJ) build/wl_icon.o src/wololoader.h src/datbuild.h src/json.h src/hubcore.h src/modsettings.h src/mdtext.h src/version.def
+build/version.dll: build/kind.$(BUILD_KIND) $(SRC) $(LUA_OBJ) build/wl_icon.o src/wololoader.h src/datbuild.h src/json.h src/hubcore.h src/modsettings.h src/mdtext.h src/modlist.h src/modsync.h src/fastq.h src/cmdq.h src/acheck.h src/anticheat.h src/modestats.h src/savestate.h src/version.def
 	mkdir -p build
 	$(CC) $(CFLAGS) -I$(LUA_DIR) -o $@ $(SRC) $(LUA_OBJ) build/wl_icon.o src/version.def $(LDFLAGS)
 
-build/ui_files.h: $(wildcard scriptorium/ui/*) tools/gen_ui_files.py
+build/ui_files.h: $(wildcard scriptorium/ui/*) $(wildcard scriptorium/ui/fonts/*) tools/gen_ui_files.py
 	mkdir -p build
 	python3 tools/gen_ui_files.py scriptorium/ui build/ui_files.h
 
@@ -68,7 +68,7 @@ build/sc_icon.o: scriptorium/scriptorium.rc art/wololoader.ico
 	mkdir -p build
 	i686-w64-mingw32-windres scriptorium/scriptorium.rc -O coff -o $@
 
-build/Scriptorium.exe: build/sc_icon.o build/ui_files.h build/icons_files.h $(SC_SRC) scriptorium/server.h scriptorium/api.h scriptorium/launcher.h scriptorium/catalog.h scriptorium/sc_zlib.h scriptorium/modio.h scriptorium/hub.h src/json.h src/datbuild.h src/hubcore.h
+build/Scriptorium.exe: build/sc_icon.o build/ui_files.h build/icons_files.h $(SC_SRC) scriptorium/server.h scriptorium/api.h scriptorium/launcher.h scriptorium/catalog.h scriptorium/sc_zlib.h scriptorium/modio.h scriptorium/hub.h scriptorium/pack.h src/json.h src/datbuild.h src/hubcore.h src/modlist.h
 	mkdir -p build
 	$(CC) $(SC_CFLAGS) -o $@ $(SC_SRC) build/sc_icon.o $(SC_LDFLAGS)
 
@@ -94,7 +94,7 @@ install: build/version.dll build/Scriptorium.exe
 	# Icons drawn over the Mods screen buttons and mod rows (ui_mods.c loads <game>\wololoader\ui\<name>.png)
 	mkdir -p "$(GAME)/wololoader/ui"
 	$(MAKE) ui-icons
-	cp build/ui/*.png "$(GAME)/wololoader/ui/"
+	cp -r build/ui/. "$(GAME)/wololoader/ui/"
 
 # Release installers (needs `make install` once: the Mods button images come from the game folder).
 VERSION := $(shell sed -n 's/^\#define WOLOLOADER_VERSION "\(.*\)"/\1/p' src/wololoader.h)
@@ -116,6 +116,10 @@ ui-icons:
 	mkdir -p build/ui
 	for f in art/ui/*.svg; do for s in 28 22 20 18; do rsvg-convert -w $$s -h $$s "$$f" -o build/ui/$$(basename "$$f" .svg)_$$s.png || exit 1; done; done
 	cp art/ui_static/*.png build/ui/   # fixed-size PNGs (main menu plaque, menu.c)
+	mkdir -p build/ui/fonts            # Mods screen fonts (uiart.c, OFL licensed)
+	cp art/fonts/*.ttf art/fonts/OFL-*.txt build/ui/fonts/
+	mkdir -p build/ui/sounds           # Wololoader's own UI sounds (uiart.c ua_sound)
+	cp art/sounds/*.wav build/ui/sounds/
 
 uninstall:
 	rm -f "$(GAME)/version.dll"

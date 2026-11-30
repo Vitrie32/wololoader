@@ -13,6 +13,8 @@
 #include "hubcore.h"
 #include "modsettings.h"
 #include "datbuild.h"
+#include "uilook.h"
+#include "modsync.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,7 +59,7 @@
 #define ROWS_Y      114
 #define ROW_STEP    50
 #define ROW_H       44
-#define PAGE_SIZE   8
+#define PAGE_SIZE   7
 #define PAGER_Y     (ROWS_Y + PAGE_SIZE * ROW_STEP + 4)   // 518
 #define STATUS_Y    560
 
@@ -79,7 +81,7 @@
 #define BAR_Y       654     // bottom button row (below the parchment)
 #define BAR_H       40
 
-enum { FILTER_ALL, FILTER_ON, FILTER_OFF, FILTER_COUNT };
+enum { FILTER_ALL, FILTER_ON, FILTER_OFF, FILTER_UPD, FILTER_COUNT };
 
 typedef void *(__cdecl *New_t)(unsigned size);
 typedef void *(__thiscall *ScreenCtor_t)(void *self, const char *name);
@@ -133,146 +135,16 @@ static int g_conf_extend_partner[WL_MAX_MODS];
 // ---- the current screen's panels ----
 static int g_view[WL_MAX_MODS];      // mod indices that pass the filter
 static int g_view_count;
-static int g_row_mod[PAGE_SIZE];     // mod index of each visible row, -1 = none
-static void *g_row_btns[PAGE_SIZE];
-static void *g_row_badge_on[PAGE_SIZE];
-static void *g_row_badge_off[PAGE_SIZE];
-static void *g_tab_btns[FILTER_COUNT];
-static void *g_btn_prev, *g_btn_next;
+static int g_row_mod[PAGE_SIZE];     // mod index of each visible card, -1 = none
+static int g_set_row[SET_ROWS];      // setting index of each settings row, -1 = none
+static int g_keep_mod = -1;          // just switched on/off: stays listed until filter/page change
 
-static void *g_btn_toggle;           // detail header: Enable / Disable
-static void *g_icon_toggle_on, *g_icon_toggle_off;
-static void *g_btn_mod_folder;       // detail: this mod's folder
-static void *g_btn_mod_edit;         // detail: Scriptorium on this mod
-static void *g_icon_mod_folder, *g_icon_mod_edit;
-static void *g_btn_settings;         // detail: opens the settings view
-static void *g_btn_update;           // detail: newer version in the Mod Hub
-static void *g_btn_set_done, *g_btn_set_defaults, *g_btn_set_prev, *g_btn_set_next;
-static void *g_set_btn[SET_ROWS];    // bool / choice: the value button; number: "+"
-static void *g_set_minus[SET_ROWS];  // number only
-static void *g_set_lbl[SET_ROWS];    // number only: the value
-static int g_set_row[SET_ROWS];      // setting index of each row, -1 = none
-
-static void *g_btn_vanilla, *g_btn_creator, *g_btn_open, *g_btn_back, *g_btn_hub, *g_btn_reload;
-static void *g_icon_vanilla, *g_icon_creator, *g_icon_folder, *g_icon_back;
-
-static void *g_lbl_ver_author, *g_lbl_state, *g_lbl_status, *g_lbl_note;
-static void *g_lbl_info[INFO_LINES];
-
-// Static string buffers (the game keeps the pointers, they must outlive the call)
-static char g_row_texts[PAGE_SIZE][192];
-static char g_tab_texts[FILTER_COUNT][32];
-static char g_page_text[32];
-static char g_status_text[128];
-static char g_default_icon[MAX_PATH];
 static char g_d_name[256], g_d_ver_author[256], g_d_state[96];
 static char g_d_info[INFO_LINES][512];
-static char g_set_names[SET_ROWS][96];
-static char g_set_vals[SET_ROWS][64];
-static char g_set_title[160];
 static char g_d_desc[1024];
 
 static void *create_screen(void);
-
-static const char *vanilla_text(void) {
-    // Shows the state the NEXT start will use (the flag file).
-    return wl_vanilla_flag_exists() ? "Vanilla Mode: On" : "Vanilla Mode: Off";
-}
-
-static void *add_label(void *s, const char *text, int x, int y, int w, int h,
-                       int font, int halign, int valign, int wrap) {
-    DWORD pair[2] = { ((DWORD *)ADDR_STYLE_PAIR)[0], ((DWORD *)ADDR_STYLE_PAIR)[1] };
-    DWORD pair2[2] = { pair[0], pair[1] };
-    ((SetTextStyle_t)ADDR_SET_TEXT_STYLE)(s, pair, pair2);
-    ((SetTextFlag_t)ADDR_SET_TEXT_FLAG)(s, 0);
-    void *label = NULL;
-    ((AddLabel_t)ADDR_ADD_LABEL)(s, s, &label, text ? text : "", x, y, w, h, font, halign, valign, wrap);
-    if (label) ((ApplyStyle_t)ADDR_APPLY_STYLE)(s, label);
-    return label;
-}
-
-static void *add_button(void *s, const char *text, int x, int y, int w, int h) {
-    return ((AddButton_t)ADDR_ADD_BUTTON)(s, s, text, NULL, x, y, w, h, 0, 0, 0);
-}
-
-static void panel_set_text(void *panel, const char *text) {
-    if (!panel) return;
-    TextPanelSetText_t fn = (TextPanelSetText_t)(*(void ***)panel)[54];
-    fn(panel, text ? text : "", 0, 0, 0);
-}
-
-static void button_set_text(void *btn, const char *text) {
-    if (btn) ((ButtonSetText_t)ADDR_BUTTON_SET_TEXT)(btn, 0, text ? text : "");
-}
-
-static void panel_set_visible(void *panel, int visible) {
-    if (panel) *(int *)((char *)panel + 0x1c) = visible ? 1 : 0;
-}
-
-static void *load_png(const char *path) {
-    void *chain = *(void **)ADDR_LOADER_CHAIN;
-    if (!chain || !path || !path[0]) return NULL;
-    // The game's loader does not survive a missing file: a mod folder deleted outside the game
-    // (file manager) while its icon was still listed crashed the Mods screen (2026-11-28).
-    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return NULL;
-    void *drawable = NULL;
-    ((LoadPng_t)ADDR_LOAD_PNG)(chain, &drawable, path);
-    return drawable;
-}
-
-// Panel showing a loaded drawable in (x,y,w,h) reference units.
-static void *panel_from_drawable(void *s, void *d, int x, int y, int w, int h) {
-    int mode3[3] = { 1, 1, 1 };
-    ((DrawableSetFit_t)(*(void ***)d)[3])(d, mode3);
-    int in_rect[4] = { x, y, w, h };
-    int out_rect[4] = { 0, 0, 0, 0 };
-    ((ScaleRect_t)ADDR_SCALE_RECT)(s, out_rect, in_rect);
-    void *panel = ((New_t)ADDR_GAME_NEW)(DRAWABLE_PANEL_SIZE);
-    if (!panel) return NULL;
-    memset(panel, 0, DRAWABLE_PANEL_SIZE);
-    ((DrawablePanelCtor_t)ADDR_DRAWABLE_PANEL_CTOR)(panel, s, out_rect, d);
-    return panel;
-}
-
-// Mod icon, pre-scaled by wl_icon_scaled to exactly size x size (iconcache.c).
-static void *mod_icon(void *s, const WlMod *m, int x, int y, int size) {
-    int own = m->icon[0] && GetFileAttributesA(m->icon) != INVALID_FILE_ATTRIBUTES;
-    const char *src = own ? m->icon : g_default_icon;
-    const char *path = wl_icon_scaled(src, own ? m->id : "default", size);
-    void *d = load_png(path);
-    if (!d && own) d = load_png(wl_icon_scaled(g_default_icon, "default", size));
-    return d ? panel_from_drawable(s, d, x, y, size, size) : NULL;
-}
-
-// Decoration PNG <game>\wololoader\ui\<name>_<w>.png, rendered by make install at
-// exactly w x w pixels (sizes 28, 22, 20, 18). Stretching a bigger PNG did not
-// work: it was drawn at natural size and clipped (seen in game 2026-11-17).
-static void *ui_icon(void *s, const char *name, int x, int y, int w) {
-    char path[MAX_PATH];
-    snprintf(path, sizeof path, "%s\\ui\\%s_%d.png", g_wl.root, name, w);
-    void *d = load_png(path);
-    if (!d) { wl_log("mods: icon %s not loaded", path); return NULL; }
-    return panel_from_drawable(s, d, x, y, w, w);
-}
-
-// The label's wrap flag has no visible effect, so break lines ourselves.
-static void wrap_text(char *out, size_t cap, const char *in, int width) {
-    size_t o = 0;
-    int col = 0;
-    while (*in && o + 2 < cap) {
-        const char *w = in;
-        while (*w == ' ') w++;
-        const char *e = w;
-        while (*e && *e != ' ' && *e != '\n') e++;
-        int len = (int)(e - w);
-        if (col > 0 && col + 1 + len > width) { out[o++] = '\n'; col = 0; }
-        else if (col > 0) { out[o++] = ' '; col++; }
-        for (const char *c = w; c < e && o + 2 < cap; c++) { out[o++] = *c; col++; }
-        in = e;
-        if (*in == '\n') { out[o++] = '\n'; col = 0; in++; }
-    }
-    out[o] = 0;
-}
+static void rebuild_screen(void);
 
 // Cuts s to max chars, ending in "..." when cut.
 static void clip(char *s, size_t max) {
@@ -441,6 +313,22 @@ static const char *update_for(const WlMod *m) {
         return g_hubver[i].version;
     }
     return NULL;
+}
+
+// The same list for modsync.c (MlHubLookup: host list flags, the Match Host / Install Pack
+// preview). 1 = on the Mod Hub (version, requires_wololoader filled), 0 = not there, -1 = the
+// list has not been fetched yet. The table is written before g_hubver_n is set, never after.
+int wl_mods_hub_lookup(const char *id, char *version, size_t vcap, char *requires_wl, size_t rcap, void *user) {
+    (void)user;
+    LONG n = g_hubver_n;
+    if (n < 0) return -1;
+    for (LONG i = 0; i < n; i++) {
+        if (_stricmp(g_hubver[i].id, id) != 0) continue;
+        snprintf(version, vcap, "%s", g_hubver[i].version);
+        snprintf(requires_wl, rcap, "%s", g_hubver[i].requires);
+        return 1;
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -698,70 +586,136 @@ static void format_details(int idx) {
     else snprintf(g_d_info[line], sizeof g_d_info[0], "Conflicts: none");
     clip(g_d_info[line], INFO_CHARS);
 
-    if (m->description[0]) wrap_text(g_d_desc, sizeof g_d_desc, m->description, DESC_CHARS);
-    else snprintf(g_d_desc, sizeof g_d_desc, "No description.");
+    // WlMod.description holds 255 bytes; the detail pane reads the whole text from mod.json.
+    g_d_desc[0] = 0;
+    char jpath[MAX_PATH], jerr[64] = "";
+    snprintf(jpath, sizeof jpath, "%s\\mod.json", m->dir);
+    char *jtext = wl_read_file(jpath, NULL);
+    if (jtext) {
+        WlJsonVal *jroot = wl_json_parse(jtext, jerr, sizeof jerr);
+        free(jtext);
+        const char *d = jroot ? wl_json_str(wl_json_get(jroot, "description"), NULL) : NULL;
+        if (d) snprintf(g_d_desc, sizeof g_d_desc, "%s", d);
+        if (jroot) wl_json_free(jroot);
+    }
+    if (!g_d_desc[0]) snprintf(g_d_desc, sizeof g_d_desc, "%s", m->description[0] ? m->description : "No description.");
 }
 
 // ---------------------------------------------------------------------------
-// Text updates (in place, no rebuild)
+// Look (0.7.5 "Codex"): every visible element is a picture drawn by uiart.c in Wololoader's
+// own fonts (Cinzel, EB Garamond) and shown as an image panel. Clicks and hover are taken
+// from the screen's own mouse handlers (ScreenPanel vtable copy: slot 27 mouse down
+// 0x4907c0 thiscall(btn, x, y, a, b) ret 0x14, slot 28 mouse move 0x490800 thiscall(x, y,
+// a, b) ret 0x10; both get pixel coordinates, the same space as ScaleRect's output, checked
+// with the main menu label 2026-11-28) and acted on from the screen tick (slot 17).
 
-static void format_row_text(int mod_idx, char *out, size_t cap) {
-    if (mod_idx < 0) { out[0] = 0; return; }
+static void *mod_icon(void *s, const WlMod *m, int x, int y, int size) {
+    int own = m->icon[0] && GetFileAttributesA(m->icon) != INVALID_FILE_ATTRIBUTES;
+    int px = (int)(size * ua_scale() + 0.5f);
+    const char *path = own ? wl_icon_scaled(m->icon, m->id, px) : ul_shield(m->id, m->name, size);
+    void *p = path ? ua_panel(s, path, x, y, size, size, NULL) : NULL;
+    if (!p && own) p = ua_panel(s, ul_shield(m->id, m->name, size), x, y, size, size, NULL);
+    return p;
+}
+
+// "Civilization", "Game mode", "Scripts" or "Mod" and the first sentence of the description.
+static void mod_kind(const WlMod *m, char *kind, size_t cap) {
+    char civs[256], modes[256], sub[MAX_PATH];
+    int units = 0;
+    read_civs(m, civs, sizeof civs, &units);
+    read_game_modes(m, modes, sizeof modes);
+    snprintf(sub, sizeof sub, "%s\\scripts", m->dir);
+    if (civs[0]) snprintf(kind, cap, "Civilization");
+    else if (modes[0]) snprintf(kind, cap, "Game mode");
+    else if (wl_mod_campaign_count(m->dir)) snprintf(kind, cap, "Campaign");    // scenarios.c
+    else if (wl_mod_scenario_count(m->dir)) snprintf(kind, cap, "Scenarios");   // scenarios.c
+    else if (count_glob(sub, "*.lua")) snprintf(kind, cap, "Scripts");
+    else snprintf(kind, cap, "Mod");
+}
+
+static void tagline(const WlMod *m, char *out, size_t cap) {
+    char kind[32];
+    mod_kind(m, kind, sizeof kind);
+    char first[200] = "";
+    const char *d = m->description;
+    size_t n = 0;
+    while (d[n] && d[n] != '.' && d[n] != ':' && d[n] != '\n' && n + 1 < sizeof first) n++;
+    memcpy(first, d, n);
+    first[n] = 0;
+    if (_stricmp(m->id, "WololoaderBase") == 0) snprintf(out, cap, "Core features and scripts");
+    else if (first[0]) snprintf(out, cap, "%s " UL_DOT " %s", kind, first);
+    else snprintf(out, cap, "%s", kind);
+}
+
+#define CARD_W UL_CARD_W
+#define CARD_H UL_CARD_H
+
+// List card for a mod: badge UPDATE / CONFLICT, faded when off.
+static const char *pic_card(int mod_idx, int selected, int hover) {
     const WlMod *m = &g_wl.mods[mod_idx];
-    char name[160];
-    snprintf(name, sizeof name, "%s", m->name);
-    clip(name, m->enabled ? 26 : 20);
+    char tag[256];
+    tagline(m, tag, sizeof tag);
     int conflict = m->enabled && (g_conf_files[mod_idx] > 0 || g_conf_extend[mod_idx] > 0);
-    snprintf(out, cap, "%s%s%s%s%s", mod_idx == g_selected_mod ? "> " : "", name,
-             m->enabled ? "" : " (off)", conflict ? " (!)" : "", update_for(m) ? " (new)" : "");
+    const char *upd = update_for(m);
+    return ul_card(m->name, upd ? "UPDATE" : conflict ? "CONFLICT" : NULL,
+                   upd ? UA_RGB(176, 106, 18) : UA_RGB(150, 40, 28), tag, !m->enabled, selected, hover);
 }
 
-static void update_tabs(void) {
-    int on = enabled_count();
-    snprintf(g_tab_texts[FILTER_ALL], sizeof g_tab_texts[0], "%sAll %d", g_filter == FILTER_ALL ? "> " : "", g_wl.listed_count);
-    snprintf(g_tab_texts[FILTER_ON], sizeof g_tab_texts[0], "%sOn %d", g_filter == FILTER_ON ? "> " : "", on);
-    snprintf(g_tab_texts[FILTER_OFF], sizeof g_tab_texts[0], "%sOff %d", g_filter == FILTER_OFF ? "> " : "", g_wl.listed_count - on);
-    for (int f = 0; f < FILTER_COUNT; f++) button_set_text(g_tab_btns[f], g_tab_texts[f]);
-    snprintf(g_status_text, sizeof g_status_text, "Wololoader v%s  -  %d of %d mods on",
-             WOLOLOADER_VERSION, on, g_wl.listed_count);
-    panel_set_text(g_lbl_status, g_status_text);
+// Vanilla Mode switch for the wood under the parchment: seal, name, what it does.
+static const char *pic_vanilla(int on, int hover) {
+    char key[64], *path = ul_slot();
+    snprintf(key, sizeof key, "vanilla|%d|%d", on, hover);
+    if (ua_cache(key, path, MAX_PATH)) return path;
+    UaCanvas *c = ua_new(300, 42);
+    if (!c) return NULL;
+    if (hover) ua_round_rect(c, 0, 0, 300, 42, 5, UA_ARGB(70, 255, 230, 170), UA_ARGB(40, 255, 230, 170), UA_ARGB(150, 240, 208, 138), 1);
+    if (on) ua_circle(c, 21, 21, 15, UA_RGB(214, 76, 62), UA_RGB(132, 26, 20), UA_RGB(104, 18, 14), 1.5f);
+    else ua_circle(c, 21, 21, 15, UA_RGB(196, 184, 156), UA_RGB(120, 108, 86), UA_RGB(90, 80, 62), 1.5f);
+    ua_text(c, UA_TITLE, 9, UA_RGB(255, 243, 214), 6, 6, 30, 30, UA_CENTER | UA_VCENTER | UA_SHADOW, on ? "ON" : "OFF");
+    ua_text(c, UA_TITLE, 15, hover ? UA_RGB(255, 236, 190) : UL_ON_WOOD, 44, 1, 250, 22, UA_SHADOW, "Vanilla Mode");
+    ua_text(c, UA_ITALIC, 14, UA_RGB(226, 206, 160), 44, 21, 250, 20, UA_SHADOW | UA_ELLIPSIS,
+            on ? "next start: no mods (for online games)" : "off: mods load as usual");
+    ua_save(c, path);
+    ua_free(c);
+    return path;
 }
 
-static void update_rows(void) {
-    for (int r = 0; r < PAGE_SIZE; r++) {
-        int mi = g_row_mod[r];
-        if (mi < 0) continue;
-        format_row_text(mi, g_row_texts[r], sizeof g_row_texts[r]);
-        button_set_text(g_row_btns[r], g_row_texts[r]);
-        panel_set_visible(g_row_badge_on[r], g_wl.mods[mi].enabled);
-        panel_set_visible(g_row_badge_off[r], !g_wl.mods[mi].enabled);
-    }
-}
+// ---------------------------------------------------------------------------
+// Screen state for clicks
 
-// Visibility of the buttons and their icons. readonly: lobby view, nothing that
-// changes mods is shown.
-static void update_buttons(void) {
-    int ro = g_return_screen != NULL;
-    int has_sel = g_selected_mod >= 0 && g_selected_mod < g_wl.listed_count;
-    int on = has_sel && g_wl.mods[g_selected_mod].enabled;
-    button_set_text(g_btn_toggle, on ? "Disable" : "Enable");
-    panel_set_visible(g_btn_toggle, !ro && has_sel);
-    panel_set_visible(g_icon_toggle_off, !ro && has_sel && on);    // cross: the button turns it off
-    panel_set_visible(g_icon_toggle_on, !ro && has_sel && !on);    // check: the button turns it on
-    panel_set_visible(g_btn_mod_folder, !ro && has_sel);
-    panel_set_visible(g_icon_mod_folder, !ro && has_sel);
-    panel_set_visible(g_btn_mod_edit, !ro && has_sel);
-    panel_set_visible(g_icon_mod_edit, !ro && has_sel);
-    panel_set_visible(g_btn_settings, !ro && has_sel);
-    void *change[] = { g_btn_vanilla, g_icon_vanilla, g_btn_creator, g_icon_creator,
-                       g_btn_open, g_icon_folder, g_btn_hub, g_btn_reload };
-    for (size_t i = 0; i < sizeof change / sizeof change[0]; i++) panel_set_visible(change[i], !ro);
-    panel_set_text(g_lbl_state, has_sel ? g_d_state : "");
-}
+enum {
+    W_TAB_HUB = 1, W_TAB_CREATE,
+    W_FILTER = 10,                      // + filter
+    W_CARD = 20,                        // + row
+    W_SEAL = 40,                        // + row
+    W_PREV = 60, W_NEXT,
+    W_TOGGLE = 70, W_SEAL_DETAIL, W_SETTINGS, W_FOLDER, W_EDIT, W_UPDATE,
+    W_SET_DONE = 80, W_SET_DEF, W_SET_PREV, W_SET_NEXT,
+    W_SET_VAL = 90,                     // + row: bool / choice / "+"
+    W_SET_MINUS = 110,                  // + row
+    W_VANILLA = 130, W_RELOAD, W_OPENMODS, W_BACK,
+    W_MATCH = 140,                      // lobby view: make my mods equal to the host's (ui_sync.c)
+    W_PACK,                             // install a mod pack from the clipboard / packs folder
+};
+
+static volatile LONG g_pending_click;
+static int g_mouse_x = -1, g_mouse_y = -1;
+typedef int (__thiscall *MouseDown_t)(void *self, int btn, int x, int y, int a, int b);
+typedef int (__thiscall *MouseMove_t)(void *self, int x, int y, int a, int b);
+typedef void (__thiscall *Tick_t)(void *self);
+static MouseDown_t g_orig_mouse_down;
+static MouseMove_t g_orig_mouse_move;
+static Tick_t g_orig_tick;
+#define VT_TICK        17
+#define VT_MOUSE_DOWN  27
+#define VT_MOUSE_MOVE  28
+
+static void *g_note_panel;
 
 static void set_note(const char *text) {
     snprintf(g_note, sizeof g_note, "%s", text ? text : "");
-    panel_set_text(g_lbl_note, g_note);
+    // The note is a picture: show the new one by building the screen again.
+    if (g_screen) rebuild_screen();
 }
 
 // ---------------------------------------------------------------------------
@@ -791,7 +745,7 @@ static void show_screen(void) {
 }
 
 // Builds a fresh screen from the current state and shows it; the old one is
-// deleted through the game's deferred queue (we may be inside its click handler).
+// deleted through the game's deferred queue.
 static void rebuild_screen(void) {
     void *old = g_screen;
     g_screen = create_screen();
@@ -804,7 +758,7 @@ int wl_mods_is_readonly_open(void) {
 }
 
 // ---------------------------------------------------------------------------
-// Clicks
+// Actions
 
 static void toggle_selected(void) {
     if (g_selected_mod < 0 || g_selected_mod >= g_wl.listed_count) return;
@@ -819,104 +773,91 @@ static void toggle_selected(void) {
     g_mods_dirty = 1;
     g_conf_valid = 0;
     g_wl.mod_count = enabled_count();
+    g_keep_mod = g_selected_mod;   // stays in the list until the filter or page changes
     wl_log("mods: mod '%s' %s", m->id, new_state ? "enabled" : "disabled");
-
-    // The row stays where it is until the filter or page changes, so the
-    // player can switch it back right away.
-    format_details(g_selected_mod);
-    update_rows();
-    update_tabs();
-    update_buttons();
+    ul_snd_own(new_state ? "seal_on" : "seal_off");
     if (g_wl_vanilla)
         set_note("Saved. Restart required (Vanilla Mode is on).");
     else if (_stricmp(m->id, "WololoaderBase") == 0)
         set_note("Saved. Binary patches need a restart; Back reloads the scripts.");
     else
-        set_note("Saved. Press Back or Reload Mods to apply, no restart needed.");
+        set_note("Saved. Back or Reload applies it, no restart needed.");
 }
 
-// Writes the selected mod's settings; Back / Reload Mods then restarts its scripts.
+// Writes the selected mod's settings; Back / Reload then restarts its scripts.
 static void save_settings(void) {
     if (g_selected_mod < 0) return;
     const WlMod *m = &g_wl.mods[g_selected_mod];
     if (wl_settings_save(m, g_set, g_set_count)) {
         g_mods_dirty = 1;
         wl_content_checksum_invalidate();   // settings are part of the multiplayer check
-        snprintf(g_note, sizeof g_note, "Saved. Press Back or Reload Mods to apply.");
+        snprintf(g_note, sizeof g_note, "Saved. Back or Reload applies it.");
         wl_log("mods: settings of '%s' saved", m->id);
     } else {
         snprintf(g_note, sizeof g_note, "Could not save the settings (wololoader\\settings).");
     }
-    panel_set_text(g_lbl_note, g_note);
 }
 
-static int __fastcall on_event(void *self, void *edx, void *panel, int code, int a, int b) {
-    (void)edx;
-    if (code != EV_LEFT_CLICK || !panel) return g_orig_event(self, panel, code, a, b);
-    int ro = g_return_screen != NULL;
-
-    if (panel == g_btn_back) {
-        if (ro) {                                   // opened read-only from the lobby
-            void *back = g_return_screen;
-            g_return_screen = NULL;
-            ((SetCurrent_t)ADDR_SET_CURRENT)(*(void **)ADDR_SCREEN_MGR, back);
-            // Remove the Mods screen from the screen list: left below the lobby, it was
-            // shown again when the lobby closed (Cancel/Back, seen in game 2026-11-15).
-            defer_delete_screen(g_screen);
-            g_screen = NULL;
-            return 1;
-        }
-        int reload = g_mods_dirty || wl_hotreload_mods_changed();
-        if (reload) {
-            char msg[512] = "";
-            wl_hotreload_run(0, msg, sizeof msg);
-            g_mods_dirty = 0;
-        }
-        // Rebuilt on the next open so counts and new mods show the current state.
-        void *old = g_screen;
+static void go_back(void) {
+    if (g_return_screen) {                      // opened read-only from the lobby
+        void *back = g_return_screen;
+        g_return_screen = NULL;
+        ((SetCurrent_t)ADDR_SET_CURRENT)(*(void **)ADDR_SCREEN_MGR, back);
+        // Remove the Mods screen from the screen list: left below the lobby, it was
+        // shown again when the lobby closed (Cancel/Back, seen in game 2026-11-15).
+        defer_delete_screen(g_screen);
         g_screen = NULL;
-        g_note[0] = 0;
-        g_settings_mode = 0;
-        g_conf_valid = 0;
-        ((SetCurrentByName_t)ADDR_SET_CURRENT_BY_NAME)(*(void **)ADDR_SCREEN_MGR, "Main Menu");
-        if (old) defer_delete_screen(old);
-        return 1;
+        return;
     }
+    if (g_mods_dirty || wl_hotreload_mods_changed()) {
+        char msg[512] = "";
+        wl_hotreload_run(0, msg, sizeof msg);
+        g_mods_dirty = 0;
+    }
+    // Rebuilt on the next open so counts and new mods show the current state.
+    void *old = g_screen;
+    g_screen = NULL;
+    g_note[0] = 0;
+    g_settings_mode = 0;
+    g_conf_valid = 0;
+    g_keep_mod = -1;
+    ((SetCurrentByName_t)ADDR_SET_CURRENT_BY_NAME)(*(void **)ADDR_SCREEN_MGR, "Main Menu");
+    if (old) defer_delete_screen(old);
+}
 
-    for (int f = 0; f < FILTER_COUNT; f++) {
-        if (panel == g_tab_btns[f]) {
-            if (g_filter != f) { g_filter = f; g_page = 0; g_selected_mod = -1; g_settings_mode = 0; rebuild_screen(); }
-            return 1;
-        }
+static void do_click(int id) {
+    int ro = g_return_screen != NULL;
+    if (id == W_BACK) { go_back(); return; }
+    if (id >= W_FILTER && id < W_FILTER + FILTER_COUNT) {
+        int f = id - W_FILTER;
+        if (g_filter != f) { g_filter = f; g_page = 0; g_selected_mod = -1; g_settings_mode = 0; g_keep_mod = -1; rebuild_screen(); }
+        return;
     }
-    if (panel == g_btn_prev || panel == g_btn_next) {
+    if (id == W_PREV || id == W_NEXT) {
         int pages = g_view_count > 0 ? (g_view_count + PAGE_SIZE - 1) / PAGE_SIZE : 1;
-        int np = g_page + (panel == g_btn_next ? 1 : -1);
-        if (np >= 0 && np < pages) { g_page = np; g_selected_mod = -1; g_settings_mode = 0; rebuild_screen(); }
-        return 1;
+        int np = g_page + (id == W_NEXT ? 1 : -1);
+        if (np >= 0 && np < pages) { g_page = np; g_selected_mod = -1; g_settings_mode = 0; g_keep_mod = -1; rebuild_screen(); }
+        return;
     }
-    for (int r = 0; r < PAGE_SIZE; r++) {
-        if (panel == g_row_btns[r] && g_row_mod[r] >= 0) {
-            if (g_selected_mod != g_row_mod[r]) {
-                g_selected_mod = g_row_mod[r];
-                g_settings_mode = 0;
-                rebuild_screen();          // swaps the big icon and every detail line
-            }
-            return 1;
-        }
+    if (id >= W_CARD && id < W_CARD + PAGE_SIZE) {
+        int mi = g_row_mod[id - W_CARD];
+        if (mi >= 0 && mi != g_selected_mod) { g_selected_mod = mi; g_settings_mode = 0; rebuild_screen(); }
+        return;
     }
-
-    if (ro) return 1;   // the change buttons are hidden in the lobby view; ignore them anyway
-
-    if (panel == g_btn_toggle) { toggle_selected(); return 1; }
-    if (panel == g_btn_settings && g_btn_settings) { g_settings_mode = 1; g_set_page = 0; rebuild_screen(); return 1; }
-    if (panel == g_btn_set_done && g_btn_set_done) { g_settings_mode = 0; rebuild_screen(); return 1; }
-    if ((panel == g_btn_set_prev || panel == g_btn_set_next) && panel) {
-        g_set_page += panel == g_btn_set_next ? 1 : -1;
-        rebuild_screen();
-        return 1;
+    // Lobby view: the one thing that may change mods there, on its own screen (ui_sync.c).
+    if (id == W_MATCH) { if (ro) wl_sync_open(1); return; }
+    if (ro) return;   // nothing below changes mods; hidden in the lobby view anyway
+    if (id == W_PACK) { wl_sync_open(0); return; }
+    if (id >= W_SEAL && id < W_SEAL + PAGE_SIZE) {
+        int mi = g_row_mod[id - W_SEAL];
+        if (mi >= 0) { g_selected_mod = mi; g_settings_mode = 0; toggle_selected(); }
+        return;
     }
-    if (panel == g_btn_set_defaults && g_btn_set_defaults) {
+    if (id == W_TOGGLE || id == W_SEAL_DETAIL) { toggle_selected(); return; }
+    if (id == W_SETTINGS) { g_settings_mode = 1; g_set_page = 0; rebuild_screen(); return; }
+    if (id == W_SET_DONE) { g_settings_mode = 0; rebuild_screen(); return; }
+    if (id == W_SET_PREV || id == W_SET_NEXT) { g_set_page += id == W_SET_NEXT ? 1 : -1; rebuild_screen(); return; }
+    if (id == W_SET_DEF) {
         for (int i = 0; i < g_set_count; i++) {
             g_set[i].on = g_set[i].def_on;
             g_set[i].num = g_set[i].def_num;
@@ -924,62 +865,93 @@ static int __fastcall on_event(void *self, void *edx, void *panel, int code, int
         }
         save_settings();
         rebuild_screen();
-        return 1;
+        return;
     }
-    for (int r = 0; r < SET_ROWS; r++) {
+    if ((id >= W_SET_VAL && id < W_SET_VAL + SET_ROWS) || (id >= W_SET_MINUS && id < W_SET_MINUS + SET_ROWS)) {
+        int r = id >= W_SET_MINUS ? id - W_SET_MINUS : id - W_SET_VAL;
         int si = g_set_row[r];
-        if (si < 0 || (panel != g_set_btn[r] && panel != g_set_minus[r])) continue;
-        wl_setting_step(&g_set[si], panel == g_set_minus[r] ? -1 : 1);
-        wl_setting_text(&g_set[si], g_set_vals[r], sizeof g_set_vals[r]);
-        if (g_set_lbl[r]) panel_set_text(g_set_lbl[r], g_set_vals[r]);
-        else button_set_text(g_set_btn[r], g_set_vals[r]);
+        if (si < 0) return;
+        wl_setting_step(&g_set[si], id >= W_SET_MINUS ? -1 : 1);
         save_settings();
-        return 1;
+        rebuild_screen();
+        return;
     }
-    if (panel == g_btn_mod_folder && g_selected_mod >= 0) {
-        wl_open_folder(g_wl.mods[g_selected_mod].dir);
-        return 1;
-    }
-    if (panel == g_btn_mod_edit && g_selected_mod >= 0) {
+    if (id == W_FOLDER && g_selected_mod >= 0) { wl_open_folder(g_wl.mods[g_selected_mod].dir); return; }
+    if (id == W_EDIT && g_selected_mod >= 0) {
         char args[96];
         snprintf(args, sizeof args, "--mod %s", g_wl.mods[g_selected_mod].id);
-        set_note(wl_launch_scriptorium_args(args)
-                     ? "Scriptorium opened on this mod. Press Reload Mods after saving."
-                     : "Scriptorium.exe not found in the wololoader folder.");
-        return 1;
+        set_note(wl_launch_scriptorium_args(args) ? "Scriptorium opened on this mod. Press Reload after saving."
+                                                  : "Scriptorium.exe not found in the wololoader folder.");
+        return;
     }
-    if (panel == g_btn_vanilla) {
+    if (id == W_VANILLA) {
         BOOL on = !wl_vanilla_flag_exists();
         if (wl_vanilla_set(on)) {
             g_mods_dirty = 1;
-            button_set_text(g_btn_vanilla, vanilla_text());
+            wl_log("Vanilla Mode set to %s (next start)", on ? "on" : "off");
+            ul_snd_own(on ? "seal_on" : "seal_off");
             set_note(on ? "Vanilla Mode on next start: no mods, no patches (for online games)."
                         : "Vanilla Mode off: mods load again on next start.");
-            wl_log("Vanilla Mode set to %s (next start)", on ? "on" : "off");
         }
-        return 1;
+        return;
     }
-    if (panel == g_btn_reload) {
+    if (id == W_RELOAD) {
         char msg[512] = "";
         wl_hotreload_run(1, msg, sizeof msg);
         g_mods_dirty = 0;
         g_conf_valid = 0;
-        snprintf(g_note, sizeof g_note, "%s", msg);
-        rebuild_screen();
-        return 1;
+        set_note(msg);
+        return;
     }
-    if (panel == g_btn_hub || (panel == g_btn_update && g_btn_update)) { wl_hub_open(g_screen, 0); return 1; }
-    if (panel == g_btn_creator) {
-        set_note(wl_launch_scriptorium() ? "Scriptorium opened. Press Reload Mods after saving."
+    if (id == W_TAB_HUB || id == W_UPDATE) { wl_hub_open(g_screen, 0); return; }
+    if (id == W_TAB_CREATE) {
+        set_note(wl_launch_scriptorium() ? "Scriptorium opened. Press Reload after saving."
                                          : "Scriptorium.exe not found in the wololoader folder.");
-        return 1;
+        return;
     }
-    if (panel == g_btn_open) {
+    if (id == W_OPENMODS) {
         char dir[MAX_PATH];
         snprintf(dir, MAX_PATH, "%s\\mods", g_wl.root);
         wl_open_folder(dir);
-        return 1;
+        return;
     }
+}
+
+static int __fastcall on_mouse_down(void *self, void *edx, int btn, int x, int y, int a, int b) {
+    (void)edx;
+    if (btn == 1 && self == g_screen) {
+        int id = ua_widget_at(self, x, y);
+        if (id) {
+            // Seals and switches get Wololoader's own sound when they change (toggle_selected).
+            int seal = (id >= W_SEAL && id < W_SEAL + PAGE_SIZE) || id == W_SEAL_DETAIL || id == W_TOGGLE || id == W_VANILLA;
+            if (!seal) ul_snd_game(50301);
+            InterlockedExchange(&g_pending_click, id);
+            return 1;
+        }
+    }
+    return g_orig_mouse_down(self, btn, x, y, a, b);
+}
+
+static int __fastcall on_mouse_move(void *self, void *edx, int x, int y, int a, int b) {
+    (void)edx;
+    if (self == g_screen) {
+        g_mouse_x = x;
+        g_mouse_y = y;
+        if (ua_widgets_hover(self, x, y)) ul_snd_game(50338);
+    }
+    return g_orig_mouse_move(self, x, y, a, b);
+}
+
+static void __fastcall on_tick(void *self, void *edx) {
+    (void)edx;
+    g_orig_tick(self);
+    if (self != g_screen) return;
+    LONG id = InterlockedExchange(&g_pending_click, 0);
+    if (id) do_click((int)id);
+}
+
+static int __fastcall on_event(void *self, void *edx, void *panel, int code, int a, int b) {
+    (void)edx;
     return g_orig_event(self, panel, code, a, b);
 }
 
@@ -990,23 +962,159 @@ static int __fastcall on_event(void *self, void *edx, void *panel, int code, int
 static void build_view(void) {
     g_view_count = 0;
     for (int i = 0; i < g_wl.listed_count; i++) {
-        int on = g_wl.mods[i].enabled ? 1 : 0;
-        if (g_filter == FILTER_ALL || (g_filter == FILTER_ON) == on) g_view[g_view_count++] = i;
+        int on = g_wl.mods[i].enabled ? 1 : 0, pass;
+        if (g_filter == FILTER_UPD) pass = update_for(&g_wl.mods[i]) != NULL;
+        else pass = g_filter == FILTER_ALL || (g_filter == FILTER_ON) == on;
+        if (pass || i == g_keep_mod) g_view[g_view_count++] = i;
     }
     int pages = g_view_count > 0 ? (g_view_count + PAGE_SIZE - 1) / PAGE_SIZE : 1;
     if (g_page >= pages) g_page = pages - 1;
     if (g_page < 0) g_page = 0;
-    // A selection must be on the shown page; else the page's first mod.
     int start = g_page * PAGE_SIZE, end = start + PAGE_SIZE;
     if (end > g_view_count) end = g_view_count;
     int found = 0;
     for (int v = start; v < end; v++) if (g_view[v] == g_selected_mod) found = 1;
     if (!found) {
-        // It may sit on another page of this filter (e.g. after Reload Mods): go there.
         for (int v = 0; v < g_view_count && !found; v++)
             if (g_view[v] == g_selected_mod) { g_page = v / PAGE_SIZE; found = 1; }
     }
     if (!found) g_selected_mod = start < end ? g_view[start] : -1;
+}
+
+// Layout (reference units, scr2p background: parchment about x 225..1140, y 15..620,
+// with the dragon ornaments in its top corners).
+#define COL_L       250
+#define COL_R       670
+#define COL_R_W     450
+#define CARDS_Y     128
+#define CARD_STEP   58
+#define ACT_Y       548
+#define FOOT_Y      652
+
+static void build_detail(void *s, int ro, int creator) {
+    format_details(g_selected_mod);
+    if (g_selected_mod < 0) {
+        ul_add_text(s, UA_TITLE, 24, UL_INK_TITLE, COL_R, 104, COL_R_W, 40, UA_ELLIPSIS, g_d_name);
+        ul_add_text(s, UA_BODY, 17, UL_INK, COL_R, 150, COL_R_W, 120, UA_WRAP, g_d_desc);
+        return;
+    }
+    const WlMod *m = &g_wl.mods[g_selected_mod];
+    const char *upd = update_for(m);
+    mod_icon(s, m, COL_R, 98, 96);
+    ul_add_text(s, UA_TITLE, 26, UL_INK_TITLE, COL_R + 110, 100, COL_R_W - 110, 40, UA_ELLIPSIS, g_d_name);
+    char kind[32], meta[320];
+    mod_kind(m, kind, sizeof kind);
+    snprintf(meta, sizeof meta, "%s%s%s", g_d_ver_author, g_d_ver_author[0] ? "  " UL_DOT "  " : "", kind);
+    ul_add_text(s, UA_ITALIC, 16, UL_INK_SOFT, COL_R + 110, 140, COL_R_W - 110, 24, UA_ELLIPSIS, meta);
+
+    // State line: seal (toggles), "Enabled" / "Disabled", update note, Disable / Enable button.
+    int pix[4];
+    if (!ro) {
+        void *n = ua_panel(s, ul_seal(m->enabled, 26, 0), COL_R + 110, 168, 26, 26, pix);
+        void *hv = ua_panel(s, ul_seal(m->enabled, 26, 1), COL_R + 110, 168, 26, 26, NULL);
+        if (n) ua_widget_add(W_SEAL_DETAIL, n, hv, pix);
+    } else {
+        ua_panel(s, ul_seal(m->enabled, 26, 0), COL_R + 110, 168, 26, 26, NULL);
+    }
+    char state[160];
+    if (upd) snprintf(state, sizeof state, "%s  " UL_DOT "  update %s ready", m->enabled ? "Enabled" : "Disabled", upd);
+    else snprintf(state, sizeof state, "%s", m->enabled ? "Enabled" : "Disabled");
+    ul_add_text(s, UA_BODY_BOLD, 16, m->enabled ? UL_INK_GREEN : UL_INK_SOFT, COL_R + 144, 170, 200, 24, UA_ELLIPSIS, state);
+    if (!ro) ul_add_button(s, W_TOGGLE, m->enabled ? "Disable" : "Enable", COL_R + COL_R_W - 96, 166, 96, 30, m->enabled ? UL_RED : UL_GREEN);
+    ua_panel(s, ul_line(COL_R_W), COL_R, 210, COL_R_W, 2, NULL);
+
+    g_set_count = wl_settings_load(m, g_set, WL_MAX_SETTINGS);
+    if (ro || g_set_count == 0) g_settings_mode = 0;
+    for (int r = 0; r < SET_ROWS; r++) g_set_row[r] = -1;
+
+    if (g_settings_mode) {
+        int pages = (g_set_count + SET_ROWS - 1) / SET_ROWS;
+        if (g_set_page >= pages) g_set_page = pages - 1;
+        if (g_set_page < 0) g_set_page = 0;
+        char title[96];
+        if (pages > 1) snprintf(title, sizeof title, "SETTINGS  " UL_DOT "  PAGE %d OF %d", g_set_page + 1, pages);
+        else snprintf(title, sizeof title, "SETTINGS");
+        ul_add_text(s, UA_TITLE, 14, UL_INK_GOLD, COL_R, 222, COL_R_W, 22, 0, title);
+        ul_add_text(s, UA_ITALIC, 14, UL_INK_SOFT, COL_R, 242, COL_R_W, 20, 0, "Saved at once; Back or Reload applies them.");
+        for (int r = 0; r < SET_ROWS; r++) {
+            int si = g_set_page * SET_ROWS + r;
+            if (si >= g_set_count) break;
+            g_set_row[r] = si;
+            int y = 268 + r * 38;
+            char val[64];
+            wl_setting_text(&g_set[si], val, sizeof val);
+            ul_add_text(s, UA_BODY, 17, UL_INK, COL_R, y, 250, 32, UA_VCENTER | UA_ELLIPSIS, g_set[si].name);
+            if (g_set[si].type == WL_SET_NUMBER) {
+                ul_add_button(s, W_SET_MINUS + r, "-", COL_R + 262, y, 34, 32, UL_BROWN);
+                ul_add_text(s, UA_BODY_BOLD, 17, UL_INK_GOLD, COL_R + 300, y, 110, 32, UA_CENTER | UA_VCENTER, val);
+                ul_add_button(s, W_SET_VAL + r, "+", COL_R + 416, y, 34, 32, UL_BROWN);
+            } else {
+                ul_add_button(s, W_SET_VAL + r, val, COL_R + 262, y, 188, 32, UL_BROWN);
+            }
+        }
+        ul_add_button(s, W_SET_DONE, "Done", COL_R, ACT_Y, 110, 36, UL_GOLD);
+        ul_add_button(s, W_SET_DEF, "Defaults", COL_R + 120, ACT_Y, 120, 36, UL_BROWN);
+        if (pages > 1) {
+            ul_add_button(s, W_SET_PREV, "<", COL_R + COL_R_W - 84, ACT_Y, 40, 36, UL_BROWN);
+            ul_add_button(s, W_SET_NEXT, ">", COL_R + COL_R_W - 40, ACT_Y, 40, 36, UL_BROWN);
+        }
+        return;
+    }
+
+    // Chips: what the mod brings.
+    const char *chips[8];
+    char cbuf[6][96];
+    int nc = 0;
+    char civs[256], modes[256], sub[MAX_PATH];
+    int units = 0;
+    read_civs(m, civs, sizeof civs, &units);
+    read_game_modes(m, modes, sizeof modes);
+    if (civs[0]) { snprintf(cbuf[nc], sizeof cbuf[0], "Civilization: %s", civs); chips[nc] = cbuf[nc]; nc++; }
+    if (modes[0]) { snprintf(cbuf[nc], sizeof cbuf[0], "Game mode: %s", modes); chips[nc] = cbuf[nc]; nc++; }
+    if (units) { snprintf(cbuf[nc], sizeof cbuf[0], "%d unit%s", units, units == 1 ? "" : "s"); chips[nc] = cbuf[nc]; nc++; }
+    int scens = wl_mod_scenario_count(m->dir);   // <mod>\scenarios\*.aoe2scenario (scenarios.c)
+    if (scens) { snprintf(cbuf[nc], sizeof cbuf[0], "%d scenario%s", scens, scens == 1 ? "" : "s"); chips[nc] = cbuf[nc]; nc++; }
+    int camps = wl_mod_campaign_count(m->dir);   // <mod>\campaigns\*.aoe2campaign (scenarios.c)
+    if (camps) { snprintf(cbuf[nc], sizeof cbuf[0], "%d campaign%s", camps, camps == 1 ? "" : "s"); chips[nc] = cbuf[nc]; nc++; }
+    snprintf(sub, sizeof sub, "%s\\scripts", m->dir);
+    int scripts = count_glob(sub, "*.lua");
+    if (scripts) { snprintf(cbuf[nc], sizeof cbuf[0], "%d Lua script%s", scripts, scripts == 1 ? "" : "s"); chips[nc] = cbuf[nc]; nc++; }
+    snprintf(sub, sizeof sub, "%s\\resources", m->dir);
+    int res = count_files(sub, 0);
+    if (res && nc < 6) { snprintf(cbuf[nc], sizeof cbuf[0], "%d game file%s", res, res == 1 ? "" : "s"); chips[nc] = cbuf[nc]; nc++; }
+    if (g_set_count && nc < 6) { snprintf(cbuf[nc], sizeof cbuf[0], "%d setting%s", g_set_count, g_set_count == 1 ? "" : "s"); chips[nc] = cbuf[nc]; nc++; }
+    if (nc) ua_panel(s, ul_chips(chips, nc, COL_R_W), COL_R, 220, COL_R_W, 26, NULL);
+
+    ul_add_text(s, UA_BODY, 17, UL_INK, COL_R, 256, COL_R_W, 132, UA_WRAP | UA_ELLIPSIS, g_d_desc);
+
+    // Source / update, folder and conflicts (format_details' info lines; their order varies).
+    char small[1600] = "";
+    for (int i = 0; i < INFO_LINES; i++) {
+        const char *l = g_d_info[i];
+        if (!l[0] || !strncmp(l, "Civilizations:", 14) || !strncmp(l, "Game modes:", 11) ||
+            !strncmp(l, "Contents:", 9) || !strcmp(l, "Conflicts: none")) continue;
+        size_t used = strlen(small);
+        snprintf(small + used, sizeof small - used, "%s%s", used ? "\n" : "", l);
+    }
+    ul_add_text(s, UA_ITALIC, 14, UL_INK_SOFT, COL_R, 394, COL_R_W, 62, UA_WRAP, small);
+
+    // Settings preview: the first two.
+    if (g_set_count > 0) {
+        ul_add_text(s, UA_TITLE, 13, UL_INK_GOLD, COL_R, 462, COL_R_W, 20, 0, "SETTINGS");
+        for (int i = 0; i < g_set_count && i < 2; i++) {
+            char val[64];
+            wl_setting_text(&g_set[i], val, sizeof val);
+            ua_panel(s, ul_setting_row(g_set[i].name, val, COL_R_W), COL_R, 484 + i * 26, COL_R_W, 24, NULL);
+        }
+    }
+
+    if (ro) return;
+    int x = COL_R;
+    if (g_set_count > 0) { ul_add_button(s, W_SETTINGS, "Settings", x, ACT_Y, 104, 36, UL_BROWN); x += 114; }
+    ul_add_button(s, W_FOLDER, "Folder", x, ACT_Y, 96, 36, UL_BROWN);
+    x += 106;
+    if (creator) { ul_add_button(s, W_EDIT, "Scriptorium", x, ACT_Y, 128, 36, UL_BROWN); x += 138; }
+    if (upd && x + 96 <= COL_R + COL_R_W) ul_add_button(s, W_UPDATE, "Update", x, ACT_Y, 96, 36, UL_GOLD);
 }
 
 static void *create_screen(void) {
@@ -1020,6 +1128,7 @@ static void *create_screen(void) {
             wl_scan_mods();
             wl_basemod_reload();
             g_conf_valid = 0;
+            g_keep_mod = -1;
             if (g_selected_mod >= g_wl.listed_count) g_selected_mod = g_wl.listed_count ? 0 : -1;
             break;
         }
@@ -1032,15 +1141,24 @@ static void *create_screen(void) {
 
     memcpy(g_vtable_block, (void *)(SCREENPANEL_VTBL - 4), sizeof g_vtable_block);
     g_orig_event = (Event_t)g_vtable[VT_EVENT];
+    g_orig_tick = (Tick_t)g_vtable[VT_TICK];
+    g_orig_mouse_down = (MouseDown_t)g_vtable[VT_MOUSE_DOWN];
+    g_orig_mouse_move = (MouseMove_t)g_vtable[VT_MOUSE_MOVE];
     g_vtable[VT_EVENT] = (void *)on_event;
+    g_vtable[VT_TICK] = (void *)on_tick;
+    g_vtable[VT_MOUSE_DOWN] = (void *)on_mouse_down;
+    g_vtable[VT_MOUSE_MOVE] = (void *)on_mouse_move;
     *(void **)s = g_vtable;
 
     ((SetBg_t)ADDR_SET_BACKGROUND)(s, "scr2p", 0xc3a4, 0);
     int ref[2] = { REF_W, REF_H };
     ((SetRef_t)ADDR_SET_REF_SIZE)(s, ref);
-
-    snprintf(g_default_icon, sizeof g_default_icon,
-             "%s\\resources\\_common\\textures\\ui\\tech-tree-icon.png", g_wl.game_dir);
+    // Pictures are drawn for the real screen size: the panels are stretched to it, the
+    // pictures are shown at their own size.
+    int cur_w = *(int *)((BYTE *)s + 0xc0);
+    ua_set_scale(cur_w > 0 ? cur_w / (float)REF_W : 1.0f);
+    ua_widgets_reset(s);
+    InterlockedExchange(&g_pending_click, 0);
 
     build_view();
     compute_conflicts();
@@ -1048,151 +1166,120 @@ static void *create_screen(void) {
     int ro = g_return_screen != NULL;
     g_screen_ro = ro;
     int creator = has_scriptorium();
+    int on = enabled_count();
+    DWORD t0 = GetTickCount();
 
-    add_label(s, ro ? "Mods (this game)" : "Mods", 0, 15, REF_W, 40, 1, 1, 1, 0);
-    g_btn_reload = add_button(s, "Reload Mods", 820, 22, 160, 40);
-    g_btn_hub    = add_button(s, "Mod Hub", 990, 22, 150, 40);
+    // ---- header ----
+    char base_icon[MAX_PATH];
+    snprintf(base_icon, sizeof base_icon, "%s\\mods\\WololoaderBase\\icon.png", g_wl.root);
+    if (GetFileAttributesA(base_icon) != INVALID_FILE_ATTRIBUTES)
+        ua_panel(s, wl_icon_scaled(base_icon, "WololoaderBase", (int)(50 * ua_scale() + 0.5f)), 262, 24, 50, 50, NULL);
+    ul_add_text(s, UA_TITLE, 32, UL_INK_TITLE, 322, 18, 360, 42, 0, ro ? "Mods in this game" : "Mods");
+    char sub[160];
+    snprintf(sub, sizeof sub, "%d of %d mods on  " UL_DOT "  Wololoader %s", on, g_wl.listed_count, WOLOLOADER_VERSION);
+    ul_add_text(s, UA_ITALIC, 16, UL_INK_SOFT, 324, 58, 400, 24, 0, sub);
+    if (!ro) {
+        int pix[4];
+        ua_panel(s, ul_button("Installed", 118, 34, UL_GOLD, 0), 750, 30, 118, 34, pix);
+        ul_add_button(s, W_TAB_HUB, "Mod Hub", 876, 30, 112, 34, UL_BROWN);
+        if (creator) ul_add_button(s, W_TAB_CREATE, "Create", 996, 30, 104, 34, UL_BROWN);
+    }
+    ua_panel(s, ul_line(870), COL_L, 90, 870, 2, NULL);
 
-    // ---- left: filter tabs, rows, pager, status ----
-    for (int f = 0; f < FILTER_COUNT; f++)
-        g_tab_btns[f] = add_button(s, "", LIST_X + f * (TAB_W + 8), TABS_Y, TAB_W, TAB_H);
+    // ---- left: filters, cards, pager ----
+    int updates = 0;
+    for (int i = 0; i < g_wl.listed_count; i++) if (update_for(&g_wl.mods[i])) updates++;
+    int fx = COL_L;
+    for (int f = 0; f < FILTER_COUNT; f++) {
+        if (f == FILTER_UPD && !updates && g_filter != FILTER_UPD) continue;
+        char label[32];
+        int n = f == FILTER_ALL ? g_wl.listed_count : f == FILTER_ON ? on : f == FILTER_OFF ? g_wl.listed_count - on : updates;
+        snprintf(label, sizeof label, "%s %d", f == FILTER_ALL ? "All" : f == FILTER_ON ? "On" : f == FILTER_OFF ? "Off" : "Updates", n);
+        int w = ua_text_width(UA_BODY_BOLD, 17, label) + 8;
+        int pix[4];
+        void *nrm = ua_panel(s, ul_filter(label, g_filter == f, 0, w), fx, 98, w, 26, pix);
+        void *hv = g_filter == f ? NULL : ua_panel(s, ul_filter(label, 0, 1, w), fx, 98, w, 26, NULL);
+        if (nrm) ua_widget_add(W_FILTER + f, nrm, hv, pix);
+        fx += w + 16;
+    }
 
     for (int r = 0; r < PAGE_SIZE; r++) {
         int v = g_page * PAGE_SIZE + r;
         g_row_mod[r] = v < g_view_count ? g_view[v] : -1;
-        g_row_btns[r] = g_row_badge_on[r] = g_row_badge_off[r] = NULL;
         if (g_row_mod[r] < 0) continue;
-        int y = ROWS_Y + r * ROW_STEP;
-        mod_icon(s, &g_wl.mods[g_row_mod[r]], LIST_X, y + 2, 40);
-        g_row_texts[r][0] = 0;
-        g_row_btns[r] = add_button(s, g_row_texts[r], LIST_X + 48, y, LIST_W - 48, ROW_H);
-        // Enabled badge on the icon's lower right corner (drawn over the icon).
-        g_row_badge_on[r]  = ui_icon(s, "badge_on", LIST_X + 24, y + 26, 18);
-        g_row_badge_off[r] = ui_icon(s, "badge_off", LIST_X + 24, y + 26, 18);
+        int mi = g_row_mod[r], y = CARDS_Y + r * CARD_STEP, pix[4];
+        int sel = mi == g_selected_mod;
+        void *nrm = ua_panel(s, pic_card(mi, sel, 0), COL_L, y, CARD_W, CARD_H, pix);
+        void *hv = sel ? NULL : ua_panel(s, pic_card(mi, 0, 1), COL_L, y, CARD_W, CARD_H, NULL);
+        if (nrm) ua_widget_add(W_CARD + r, nrm, hv, pix);
+        mod_icon(s, &g_wl.mods[mi], COL_L + 8, y + 5, 42);
+        int on_mod = g_wl.mods[mi].enabled;
+        void *sn = ua_panel(s, ul_seal(on_mod, 30, 0), COL_L + CARD_W - 42, y + 11, 30, 30, pix);
+        if (!ro) {
+            void *sh = ua_panel(s, ul_seal(on_mod, 30, 1), COL_L + CARD_W - 42, y + 11, 30, 30, NULL);
+            if (sn) ua_widget_add(W_SEAL + r, sn, sh, pix);
+        }
     }
-    if (g_view_count == 0) {
-        add_label(s, g_filter == FILTER_OFF ? "Every mod is on." :
-                     g_filter == FILTER_ON ? "No mod is on." : "No mods installed.",
-                  LIST_X, ROWS_Y + 10, LIST_W, 30, 0xa, 1, 1, 0);
-    }
+    if (g_view_count == 0)
+        ul_add_text(s, UA_ITALIC, 17, UL_INK_SOFT, COL_L, CARDS_Y + 14, CARD_W, 30, UA_CENTER,
+                 g_filter == FILTER_OFF ? "Every mod is on." : g_filter == FILTER_ON ? "No mod is on." :
+                 g_filter == FILTER_UPD ? "Every mod is up to date." : "No mods installed yet.");
 
     int pages = g_view_count > 0 ? (g_view_count + PAGE_SIZE - 1) / PAGE_SIZE : 1;
-    g_btn_prev = g_btn_next = NULL;
     if (pages > 1) {
-        g_btn_prev = add_button(s, "< Prev", LIST_X, PAGER_Y, 90, 34);
-        snprintf(g_page_text, sizeof g_page_text, "Page %d / %d", g_page + 1, pages);
-        add_label(s, g_page_text, LIST_X + 95, PAGER_Y, LIST_W - 190, 34, 0xa, 1, 1, 0);
-        g_btn_next = add_button(s, "Next >", LIST_X + LIST_W - 90, PAGER_Y, 90, 34);
-    }
-    g_lbl_status = add_label(s, "", LIST_X, STATUS_Y, LIST_W, 24, 0xa, 0, 1, 0);
-
-    // ---- right: detail pane ----
-    format_details(g_selected_mod);
-    if (g_selected_mod >= 0) mod_icon(s, &g_wl.mods[g_selected_mod], DET_X, HEAD_Y, 96);
-    int head_x = g_selected_mod >= 0 ? TEXT_X : DET_X;
-    int head_w = g_selected_mod >= 0 ? TEXT_W : DET_W;
-    add_label(s, g_d_name, head_x, HEAD_Y, head_w, 40, 1, 0, 0, 0);
-    g_lbl_ver_author = add_label(s, g_d_ver_author, TEXT_X, HEAD_Y + 42, TEXT_W, 24, 0xa, 0, 0, 0);
-    g_btn_toggle = add_button(s, "Disable", TEXT_X, HEAD_Y + 72, 150, 38);
-    g_icon_toggle_on  = ui_icon(s, "check", TEXT_X + 10, HEAD_Y + 80, 22);
-    g_icon_toggle_off = ui_icon(s, "cross", TEXT_X + 10, HEAD_Y + 80, 22);
-    g_lbl_state = add_label(s, "", TEXT_X + 162, HEAD_Y + 72, TEXT_W - 162, 38, 0xa, 0, 1, 0);
-
-    g_set_count = g_selected_mod >= 0 ? wl_settings_load(&g_wl.mods[g_selected_mod], g_set, WL_MAX_SETTINGS) : 0;
-    if (ro || g_set_count == 0) g_settings_mode = 0;
-    for (int i = 0; i < INFO_LINES; i++) g_lbl_info[i] = NULL;
-    for (int r = 0; r < SET_ROWS; r++) { g_set_btn[r] = g_set_minus[r] = g_set_lbl[r] = NULL; g_set_row[r] = -1; }
-    g_btn_mod_folder = g_icon_mod_folder = g_btn_mod_edit = g_icon_mod_edit = g_btn_settings = NULL;
-    g_btn_set_done = g_btn_set_defaults = g_btn_set_prev = g_btn_set_next = NULL;
-
-    if (g_settings_mode) {
-        // Settings view: one row per setting (name left, control right), pages of SET_ROWS.
-        int pages = (g_set_count + SET_ROWS - 1) / SET_ROWS;
-        if (g_set_page >= pages) g_set_page = pages - 1;
-        if (g_set_page < 0) g_set_page = 0;
-        if (pages > 1)
-            snprintf(g_set_title, sizeof g_set_title, "Settings (page %d / %d): saved at once", g_set_page + 1, pages);
-        else
-            snprintf(g_set_title, sizeof g_set_title, "Settings: saved at once, applied on Back or Reload Mods");
-        add_label(s, g_set_title, DET_X, INFO_Y - 8, DET_W, 24, 0xa, 0, 0, 0);
-        for (int r = 0; r < SET_ROWS; r++) {
-            int si = g_set_page * SET_ROWS + r;
-            if (si >= g_set_count) break;
-            g_set_row[r] = si;
-            int y = INFO_Y + 22 + r * SET_STEP;
-            snprintf(g_set_names[r], sizeof g_set_names[r], "%s", g_set[si].name);
-            clip(g_set_names[r], 52);
-            add_label(s, g_set_names[r], DET_X, y, 290, 34, 0xa, 0, 1, 0);
-            wl_setting_text(&g_set[si], g_set_vals[r], sizeof g_set_vals[r]);
-            if (g_set[si].type == WL_SET_NUMBER) {
-                g_set_minus[r] = add_button(s, "-", DET_X + 300, y, 50, 34);
-                g_set_lbl[r] = add_label(s, g_set_vals[r], DET_X + 355, y, 110, 34, 0xa, 1, 1, 0);
-                g_set_btn[r] = add_button(s, "+", DET_X + 470, y, 50, 34);
-            } else {
-                g_set_btn[r] = add_button(s, g_set_vals[r], DET_X + 300, y, 220, 34);
-            }
-        }
-        g_btn_set_done = add_button(s, "Done", DET_X, ACTIONS_Y, 150, 36);
-        g_icon_mod_folder = ui_icon(s, "back", DET_X + 12, ACTIONS_Y + 8, 20);
-        g_btn_set_defaults = add_button(s, "Defaults", DET_X + 160, ACTIONS_Y, 150, 36);
-        if (pages > 1) {
-            g_btn_set_prev = add_button(s, "<", DET_X + 410, ACTIONS_Y, 50, 36);
-            g_btn_set_next = add_button(s, ">", DET_X + 470, ACTIONS_Y, 50, 36);
-        }
-    } else {
-        for (int i = 0; i < INFO_LINES; i++)
-            g_lbl_info[i] = add_label(s, g_d_info[i], DET_X, INFO_Y + i * INFO_STEP, DET_W, 24, 0xa, 0, 0, 0);
-        add_label(s, g_d_desc, DET_X, DESC_Y, DET_W, ACTIONS_Y - DESC_Y - 8, 0xa, 0, 0, 0);
-
-        // Actions row, 530 wide: Open Folder 160 | Edit in Scriptorium 220 | Settings 130.
-        g_btn_mod_folder = add_button(s, "Open Folder", DET_X, ACTIONS_Y, 160, 36);
-        g_icon_mod_folder = ui_icon(s, "folder", DET_X + 10, ACTIONS_Y + 7, 22);
-        int ax = DET_X + 170;
-        if (creator) {
-            g_btn_mod_edit = add_button(s, "Edit in Scriptorium", ax, ACTIONS_Y, 220, 36);
-            g_icon_mod_edit = ui_icon(s, "quill", ax + 10, ACTIONS_Y + 7, 22);
-            ax += 230;
-        }
-        if (g_set_count > 0) { g_btn_settings = add_button(s, "Settings", ax, ACTIONS_Y, 130, 36); ax += 140; }
-        // Update: opens the Mod Hub, which installs the new version (and keeps a local copy in the trash).
-        g_btn_update = NULL;
-        if (g_selected_mod >= 0 && update_for(&g_wl.mods[g_selected_mod]) && !ro) {
-            if (ax + 110 > DET_X + DET_W) ax = DET_X + DET_W - 110;   // no room: covers the last button
-            g_btn_update = add_button(s, "Update", ax, ACTIONS_Y, 110, 36);
-        }
+        int cx = COL_L + CARD_W / 2;
+        char pg[32];
+        snprintf(pg, sizeof pg, "Page %d of %d", g_page + 1, pages);
+        if (g_page > 0) ul_add_button(s, W_PREV, "<", cx - 110, 542, 34, 30, UL_BROWN);
+        ul_add_text(s, UA_ITALIC, 16, UL_INK_SOFT, cx - 70, 545, 140, 24, UA_CENTER, pg);
+        if (g_page < pages - 1) ul_add_button(s, W_NEXT, ">", cx + 76, 542, 34, 30, UL_BROWN);
     }
 
-    // Note line: build error, last reload result or the last action's message.
+    // ---- right: detail ----
+    build_detail(s, ro, creator);
+
+    // ---- note line ----
     const char *last_hr = wl_hotreload_last_message();
     if (g_wl_build_error[0])
         snprintf(g_note, sizeof g_note, "Build error: %s", g_wl_build_error);
     else if (!g_note[0] && last_hr && last_hr[0])
         snprintf(g_note, sizeof g_note, "%s", last_hr);
-    clip(g_note, INFO_CHARS);
-    g_lbl_note = add_label(s, g_note, DET_X, STATUS_Y, DET_W, 24, 0xa, 0, 1, 0);
-
-    // ---- bottom bar: same height and baseline for every button ----
-    int x = LIST_X;
-    g_btn_vanilla = add_button(s, vanilla_text(), x, BAR_Y, 220, BAR_H);
-    g_icon_vanilla = ui_icon(s, "swords", x + 10, BAR_Y + 9, 22);
-    x += 230;
-    g_btn_creator = g_icon_creator = NULL;
-    if (creator) {
-        g_btn_creator = add_button(s, "Mod Creator", x, BAR_Y, 190, BAR_H);
-        g_icon_creator = ui_icon(s, "quill", x + 10, BAR_Y + 9, 22);
-        x += 200;
+    g_note_panel = NULL;
+    // Lobby view: how my mods folder compares with the host's list (mpcheck.c receives it).
+    const MlList *host = ro ? wl_modsync_host_list() : NULL;
+    if (host && !g_wl_build_error[0]) {       // always fresh: Match Host may just have run
+        static MlList disk;
+        static MlDiff diff;
+        char parts[200];
+        wl_modsync_disk_list(&disk);
+        ml_diff(host, &disk, 1, &diff);
+        ml_diff_summary(&diff, parts, sizeof parts);
+        if (diff.count) snprintf(g_note, sizeof g_note, "Your mods differ from the host's (%s). Press Match Host.", parts);
+        else if (wl_modsync_reload_pending()) snprintf(g_note, sizeof g_note, "Your mods folder has the host's mods. Leave the lobby and join again to load them.");
+        else snprintf(g_note, sizeof g_note, "You have the same mods as the host.");
     }
-    g_btn_open = add_button(s, "Mods Folder", x, BAR_Y, 190, BAR_H);
-    g_icon_folder = ui_icon(s, "folder", x + 10, BAR_Y + 9, 22);
-    g_btn_back = add_button(s, "Back", 1140 - 130, BAR_Y, 130, BAR_H);
-    g_icon_back = ui_icon(s, "back", 1140 - 120, BAR_Y + 10, 20);
-    (void)g_icon_back;
+    if (g_note[0]) {
+        ua_panel(s, ul_text(UA_ITALIC, 15, g_wl_build_error[0] ? UL_INK_RED : UL_INK_GOLD, 870, 22, UA_ELLIPSIS, g_note),
+                 COL_L, 594, 870, 22, NULL);
+    }
 
-    update_tabs();
-    update_rows();
-    update_buttons();
-    wl_log("mods: screen %p (filter %d, page %d, %d shown, selected %d)",
-           s, g_filter, g_page, g_view_count, g_selected_mod);
+    // ---- bottom bar on the wood ----
+    if (!ro) {
+        // Vanilla Mode is a switch (a setting for the next start), not an action: it sits on its
+        // own at the left; the actions are grouped next to Back.
+        int vo = wl_vanilla_flag_exists(), pix[4];
+        void *vn = ua_panel(s, pic_vanilla(vo, 0), 228, FOOT_Y - 1, 300, 42, pix);
+        void *vh = ua_panel(s, pic_vanilla(vo, 1), 228, FOOT_Y - 1, 300, 42, NULL);
+        if (vn) ua_widget_add(W_VANILLA, vn, vh, pix);
+        ul_add_button(s, W_PACK, "Install Pack", 558, FOOT_Y, 150, 40, UL_BROWN);
+        ul_add_button(s, W_OPENMODS, "Mods Folder", 716, FOOT_Y, 150, 40, UL_BROWN);
+        ul_add_button(s, W_RELOAD, "Reload", 874, FOOT_Y, 126, 40, UL_BROWN);
+    }
+    if (host) ul_add_button(s, W_MATCH, "Match Host", 830, FOOT_Y, 170, 40, UL_GREEN);
+    ul_add_button(s, W_BACK, "Back", 1010, FOOT_Y, 130, 40, UL_GOLD);
+
+    wl_log("mods: screen %p (filter %d, page %d, %d shown, selected %d, %lu ms)",
+           s, g_filter, g_page, g_view_count, g_selected_mod, GetTickCount() - t0);
     return s;
 }
 
@@ -1234,9 +1321,9 @@ void wl_mods_return_from_hub(int mods_changed) {
         snprintf(g_note, sizeof g_note, "Mod Hub changes saved. Press Back or Reload Mods to apply.");
         rebuild_screen();
         wl_log("mods: returned from Mod Hub (rescanned: %d mods)", g_wl.listed_count);
-    } else if (g_screen) {
-        show_screen();
     } else {
+        // Always a fresh screen: the click / hover list (uiart.c) now belongs to the Hub's
+        // screen, and pictures may have changed (Hub icons, update badges).
         rebuild_screen();
     }
 }

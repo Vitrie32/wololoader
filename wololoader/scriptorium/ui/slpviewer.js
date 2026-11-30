@@ -405,7 +405,8 @@
       <div class="slpv-body">
         <aside class="slpv-side">
           <div class="slpv-side-top">
-            <button class="btn btn-save btn-sm slpv-new" title="Make a sprite from a PNG or JPG with the SLP creator. It is saved in this mod.">+ New sprite from PNG</button>
+            <button class="btn btn-save btn-sm slpv-studio" title="Sprite Studio: unit graphics from PNG frames, sprite sheets or GIFs, with player colour, shadow, preview and the unit's graphics set">Sprite Studio</button>
+            <button class="btn btn-wood btn-sm slpv-new" title="Make a sprite from a PNG or JPG with the SLP creator. It is saved in this mod.">+ New sprite from PNG</button>
           </div>
           <label class="slpv-check slpv-game-toggle" title="Also browse the game's own sprites, for reference. Read only.">
             <input type="checkbox" class="slpv-game"> Show game sprites
@@ -468,6 +469,12 @@
 
     const q = (sel) => root.querySelector(sel);
     q('.slpv-new').addEventListener('click', () => createFromPng());
+    // Sprite Studio (spritestudio.js) opens the selected mod sprite, or starts empty
+    q('.slpv-studio').addEventListener('click', () => {
+      if (!window.SpriteStudio) return;
+      const it = st.selected;
+      SpriteStudio.open(it && it.mod && /drs\/graphics\//.test(it.path) ? { modSlp: it.name } : {});
+    });
     q('.slpv-game').addEventListener('change', (e) => setGameShown(e.target.checked));
     root.querySelectorAll('.slpv-source').forEach(btn => btn.addEventListener('click', () => setSource(btn.dataset.source)));
     q('.slpv-filter').addEventListener('input', (e) => { st.filter = e.target.value; renderList(); });
