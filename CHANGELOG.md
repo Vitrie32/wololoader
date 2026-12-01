@@ -1,5 +1,9 @@
 # Wololoader changelog
 
+## 0.8.1
+
+- **Crash fix (Windows): heap corruption at a match start or restart** after a mod played sounds (Clash of Empires, Last Stand, Napoleonic Wars, any `Sound.PlayFile`; also the civ history narration). Wololoader stopped a finished sound and then released it, and the game had already freed it at the stop, so it was freed twice. Windows ends the game there (`c0000374`, then a hang); under Wine it went unnoticed. Sounds are now released once, the way the game does it: playing ones still stop (fade out) and the game frees them.
+
 ## 0.8.0
 
 - **Sprite Studio** (Scriptorium, Sprites page): make unit graphics without outside tools. Drop PNG frames, one sprite sheet, an animated GIF or an SLP; set angles (mirrored like the game's 8-angle units), frames and the anchor (click on a game tile with the unit's footprint); the picture is mapped onto the game palette (optional dithering), magenta (or player-1 blue, a picked colour or a mask) becomes the player colour, a shadow is generated from the silhouette (or taken from the picture or a separate one) and the game's "behind a building" outline is added. Preview: animation at game speed, all angles around the unit, the frames, all 8 player colours and next to the game's own graphic. Open any unit's game sprite, export it to PNG to repaint (the repainted sheet keeps its layout) or use it as a template. **Save to mod** writes `resources/_common/drs/graphics/<id>.slp` (free id from 15000) and the unit's `"graphics"` entry, with `frames` / `angles` when they differ from the game graphic; **Test it** starts a match. Checked in the hidden test game: player colours per player, see-through shadow, anchors on the ground.

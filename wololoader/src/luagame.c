@@ -354,34 +354,43 @@ static void __fastcall hook_start_game(void *game, void *edx) {
     wl_gamecmd_frame();              // the commands of game_start go out now (they wait in the queue, gamecmd.c)
 }
 
-static void sfx_release(void **h) {
-    if (!*h) return;
-    int *ref = (int *)((char *)*h + 4);
+// Drop our reference to a game SoundObject and stop it (re/FINDINGS.md "Sound object lifetime").
+// This is the ONLY way to stop or free a sound handle we hold. The game does exactly this
+// (0x6a3020 stop_endgame_music, HistoryScreen dtor 0x6cd330): `dec [obj+4]; jnz; call [vtbl+0]`.
+// vtable slot 0 of a SoundObject (vtable 0x9b0ca4) IS 0x46afb0 ("stop"): on a playing sound it
+// only starts the fade-out (state 1) and the SoundSystem tick 0x46bf70 deletes the object when
+// the fade ends; on a finished sound (state 4) it deletes the object at once (vtbl[1](1) = 0x46dd70).
+// Never call 0x46afb0 yourself on a handle you still release afterwards: once the sound has
+// finished, that call frees the object and the release then frees it a second time
+// (STATUS_HEAP_CORRUPTION c0000374 at the next match start, 0.8.0; fixed 0.8.1).
+void wl_sound_release(void **h) {
+    if (!h || !*h) return;
+    void *obj = *h;
+    *h = NULL;   // before the call: nothing can see a half-freed handle
+    int *ref = (int *)((char *)obj + 4);
     if (--(*ref) == 0) {
-        typedef void (__thiscall *SoundDtor_t)(void *obj);
-        ((SoundDtor_t)(*(void ***)*h)[0])(*h);
+        typedef void (__thiscall *SoundRelease_t)(void *obj);
+        ((SoundRelease_t)(*(void ***)obj)[0])(obj);
     }
-    *h = NULL;
 }
 
 // Play a WAV/MP3 sound file through the game's SFX channel (SoundSystem::play_sound 0x46ba10,
 // storage_id=0 raw path, chan=1 SFX, SoundObject::play 0x46b010 — verified in victory.c/history.c).
 static void *g_lua_sfx_handle;
 // A sound cut after a while (Sound.PlayFile(path, seconds), e.g. the first 6 s of the victory
-// music): kept in its own handle so other sounds do not end it, stopped from the frame tick with
-// SoundObject::stop 0x46afb0 (verified, FINDINGS "Sound playback"). Wall clock: sound only.
+// music): kept in its own handle so other sounds do not end it, released from the frame tick
+// (wl_sound_release: the release stops it). Wall clock: sound only.
 static void *g_timed_sfx;
 static DWORD g_timed_stop_at;
 static void timed_sfx_frame(void) {
     if (!g_timed_sfx || (LONG)(GetTickCount() - g_timed_stop_at) < 0) return;
-    ((void (__thiscall *)(void *))0x46afb0)(g_timed_sfx);
-    sfx_release(&g_timed_sfx);
+    wl_sound_release(&g_timed_sfx);   // stops it (fade) or frees it when already finished
 }
 static int play_on(const char *path, void **slot, int chan);
 static int play_sfx(const char *path, void **slot) { return play_on(path, slot, 1); }
 int wl_play_sfx_file(const char *path) { return play_sfx(path, &g_lua_sfx_handle); }
 int wl_play_sfx_file_for(const char *path, int ms) {
-    if (g_timed_sfx) { ((void (__thiscall *)(void *))0x46afb0)(g_timed_sfx); sfx_release(&g_timed_sfx); }
+    wl_sound_release(&g_timed_sfx);
     if (!play_sfx(path, &g_timed_sfx)) return 0;
     g_timed_stop_at = GetTickCount() + (DWORD)(ms > 0 ? ms : 0);
     return 1;
@@ -424,7 +433,7 @@ static int play_on(const char *path, void **slot, int chan) {
         : "eax", "ecx", "edx", "memory", "cc"
     );
     if (!out_handle) return 0;
-    sfx_release(slot);
+    wl_sound_release(slot);
     *slot = out_handle;
     ((StartSound_t)0x46b010)(out_handle);
     return 1;
@@ -470,9 +479,7 @@ static void music_mute_game(void) {
     wl_log("music: game soundtrack (list %d) stopped", list);
 }
 static void music_release(void) {
-    if (!g_music) return;
-    ((void (__thiscall *)(void *))0x46afb0)(g_music);
-    sfx_release(&g_music);
+    wl_sound_release(&g_music);
 }
 static int music_start_track(int i) {
     if (i < 0 || i >= g_pl_n) return 0;
@@ -528,8 +535,8 @@ void wl_sound_end_match(void) {
     if (!g_match_sound && !g_music_on && !g_music) return;
     g_match_sound = 0;
     music_stop(0);
-    if (g_lua_sfx_handle) { ((void (__thiscall *)(void *))0x46afb0)(g_lua_sfx_handle); sfx_release(&g_lua_sfx_handle); }
-    if (g_timed_sfx) { ((void (__thiscall *)(void *))0x46afb0)(g_timed_sfx); sfx_release(&g_timed_sfx); }
+    wl_sound_release(&g_lua_sfx_handle);   // one release each: it also stops them (see wl_sound_release)
+    wl_sound_release(&g_timed_sfx);
     wl_log("music: match sounds ended");
 }
 static void music_frame(void) {
@@ -544,7 +551,7 @@ static void music_frame(void) {
         next = (int)((now / 7 + (DWORD)g_pl_i * 13u + 1u) % (DWORD)g_pl_n);
         if (next == g_pl_i) next = (next + 1) % g_pl_n;
     } else if (next >= g_pl_n) {
-        if (!g_music_loop) { sfx_release(&g_music); g_music_on = 0; music_stop(game_screen() != NULL); return; }
+        if (!g_music_loop) { wl_sound_release(&g_music); g_music_on = 0; music_stop(game_screen() != NULL); return; }
         next = 0;
         if (g_pl_n == 1) wl_log("music: loop");
     }

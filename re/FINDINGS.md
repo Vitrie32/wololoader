@@ -843,6 +843,21 @@ Every create command (Wololoader batches, `exec_spawn_neutral`, and the game's c
 ### Map labels without trails (`uikit.c` under_save / under_restore)
 The Lua UI is drawn into the game screen's draw area `[screen+0xc]` (paint hook `0x6c2e40`), which the game composes over the map every frame but repaints only where its own panels change. A label that moves with the camera left its old pixels there (seen with DXVK; the WineD3D test did not show it). Now the pixels under every World/MinimapAt element are saved before it is drawn and put back (in reverse order) at the start of the next paint. Scrolling test in the hidden game: no leftover letters.
 
+### Sound object lifetime (verified in disassembly and in a hidden game 2026-12-01; the 0.8.0 crash)
+
+| Address | Role | Evidence |
+|---|---|---|
+| `0x9b0ca4` | vtable of the 0x158-byte SoundObject made by `0x46ba10` (ctor `0x46d9e0` stores it at `0x46da35`; base vtables `0x9b0a78` then `0x9ae7d4` set back by the dtor chain `0x46ac50`) | slots: `[0]` = `0x46afb0`, `[1]` = `0x46dd70` (deleting dtor, `ret 4`, `operator delete(this, 0x158)` at `0x46dd87`) |
+| `0x46afb0` | **the refcount-zero handler** (slot 0), not a plain "stop" | `state = [obj+8]`; if `state` is in set `0xada20c` = {3,1,2} (active, built at `0x410a50`) and `[obj+0x30] != 1`: `state = 1` (fade out) and return; else (`0` stopped, `4` finished) `vtbl[1](1)` = **delete this** (`0x46afd8..0x46afe2`). |
+| `0x46ba10` | play_sound: our handle has refcount 1 | `+1` temp, `+1` out, `-1` temp (`0x46bb..`): caller owns exactly one reference. |
+| `0x46bf70` | SoundSystem tick over the playing list `ss+0x20` | calls slot 8 (`0x46b0e0`); when it returns 0 (sound ended or fade-out done AND `[obj+4] == 0`, `0x46b1d4`/`0x46b20e`) it deletes the object (`push 1; call [eax+4]`, `0x46bfae`). With a reference held, an ended sound stays alive with `state = 4`. The list holds no reference. |
+| `0x6a3020`, `0x6cd330` | the game's own release of a sound handle | `add dword [ecx+4],-1; jne; mov eax,[ecx]; call [eax]`: one decrement, no explicit stop. |
+| `0x437000` / `0x433080` | base slot 0 / base deleting dtor (vtable `0x9ae7d4`) | what a freed SoundObject still points at: `0x437000` calls `vtbl[1](1)` = `0x433080` = `operator delete` again. |
+
+Rule: a sound handle is dropped with ONE release (`dec [obj+4]`, at 0 `call [vtbl]`): that stops a playing sound (fade, then the tick frees it) and frees a finished one. Never call `0x46afb0` and then release: when the sound has finished, `0x46afb0` frees it and the release frees it again. Code: `wl_sound_release` (`luagame.c`), used by Sound.PlayFile / timed sounds / music and `history.c`; `victory.c` already released once.
+
+The 0.8.0 crash (a player's Windows log, Clash of Empires, 3rd start after Restart): `EXCEPTION c0000374` in ntdll with `version.dll+68d14` (`wl_sound_end_match+0xa4`) -> `0x43700b` -> `0x43309a` -> `0x8d481a` (free) on the stack: exactly the second delete through the freed object's base vtable. Under Wine a double free is silently ignored (no message even with `err+heap`; `warn+heap` turns on free-filling, and then the game itself faults early at `0x5aa975` reading `0xfeeefeee` in CoE, unrelated to sounds, not investigated). Shown instead with a diagnostic build that logged `HeapSize` of the object: 0.8.0 logged `state=4 ... after stop: heapsize=-1 (FREED)` before every release at a match start and `state=0 ... FREED` at every timed-sound stop; with one release: finished sounds freed once by the release, playing ones (`state` 1/3) still allocated and their addresses reused by later sounds (freed by the tick). 5 Clash of Empires matches (3 Lua restarts + the menu's Restart), quit to the statistics screen, 4 Last Stand matches, Napoleonic Wars: no exception.
+
 ### Match end sounds (`luagame.c` wl_sound_end_match)
 After a victory the mod's `Sound.PlayFile` of `won1.mp3` (SFX channel, handle `g_lua_sfx_handle`) was never stopped and ran on into the main menu. Now the scripts' music and sound file handles are stopped (`0x46afb0` + release) when the end screen starts its music (`victory.c` hook `0x6a2e00`), when the game screen goes away, at the next match start and on the main menu tick. Log in the hidden game: "music: match sounds ended" at the statistics screen.
 

@@ -373,18 +373,10 @@ static void load_mod_histories(void) {
 
 static void history_stop_sound(void *self) {
     if (!self) return;
-    void **snd_ptr = (void **)((char *)self + 0x2a8);
-    void *obj = *snd_ptr;
-    if (obj) {
-        *snd_ptr = NULL;
-        ((void (__thiscall *)(void *))ADDR_STOP_SOUND)(obj);
-        int *ref = (int *)((char *)obj + 4);
-        if (--(*ref) == 0) {
-            typedef void (__thiscall *SoundDtor_t)(void *self);
-            SoundDtor_t dtor = (SoundDtor_t)(*(void ***)obj)[0];
-            dtor(obj);
-        }
-    }
+    // One release, like the game's own HistoryScreen dtor (0x6cd330: dec [obj+4]; call [vtbl+0]).
+    // The release stops the narration; an extra 0x46afb0 call before it freed a finished
+    // narration twice (see wl_sound_release, re/FINDINGS.md "Sound object lifetime").
+    wl_sound_release((void **)((char *)self + 0x2a8));
 }
 
 static void history_play_sound(void *self, const char *mp3) {

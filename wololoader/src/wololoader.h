@@ -2,7 +2,7 @@
 #pragma once
 #include <windows.h>
 
-#define WOLOLOADER_VERSION "0.8.0"
+#define WOLOLOADER_VERSION "0.8.1"
 #define WL_MAX_MODS 256
 
 typedef struct {
@@ -147,6 +147,7 @@ int wl_play_sfx_file_for(const char *path, int ms);   // stopped after ms (real 
 int wl_music_play(const char *path, int loop);       // Music channel, mutes the game's soundtrack (luagame.c)
 void wl_music_stop(void);
 void wl_sound_end_match(void);
+void wl_sound_release(void **handle);   // luagame.c: drop (and so stop) a game SoundObject we own; never call 0x46afb0 too
 int wl_music_play_list(const char *const *paths, int n, int loop, int shuffle);   // luagame.c: playlist on the Music channel
 int wl_gamemode_music_start(void);   // gamemodes.c: the running mode's mod.json "music" (match start); 1 playing, 0 retry, -1 none   // luagame.c: the match is over: scripts' music and sound files end
 
